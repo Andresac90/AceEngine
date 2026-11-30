@@ -531,9 +531,17 @@ In order, per screen pixel:
    surface) and highlights on convex creases from the normals.
 4. Tone map: exposure, then a gentle shoulder `c / (1 + 0.25 max(c))` that
    keeps flat colors flat.
-5. Palette snap (ordered dithering): a 4x4 Bayer offset scaled by `dither` is
-   added to the color, then the nearest of up to 64 palette colors is chosen
-   (perceptually weighted distance).
+5. Palette snap with pattern dithering (`snapToPalette` in `common.hlsli`):
+   the nearest of up to 64 palette colors (perceptually weighted distance),
+   then a second color where the snap error points; a 4x4 Bayer threshold
+   picks between the two in the proportion that mixes back to the color,
+   scaled by `dither`. So a tint the palette lacks still shows as a pattern:
+   pale pink ice reflecting red fans is grey with red pixels, not plain grey.
+   Changed 2026-11-30 (Windows): before, a small Bayer offset (6% of the range
+   at `dither` 1) was added and the nearest color kept, which turned every
+   pale tint grey; reflections on the arena ice lost their color in both
+   modes. Smooth gradients (the village sky) now dither between their two
+   palette colors instead of stepping.
 6. Integer upscale (`integerScale`): a whole number of screen pixels per game
    pixel; the camera is widened slightly instead of stretching the image.
 
@@ -629,6 +637,10 @@ above are pessimistic.
   needed for large ones); no raster shadows for point lights.
 - Raster reflections are screen space: what is off screen or hidden is not
   reflected (the path tracer has no such limit), and roughness is ignored.
+  Where a raster ray finds nothing the surface keeps all of its own light,
+  while the path tracer always trades diffuse light for the reflection
+  (Fresnel): at a low angle the path-traced ice mirrors the dark roof and
+  stands and reads greyer than the raster ice. The path tracer is the right one.
   The raster arena therefore shows no skater shadows (its lights are point
   lights) and fewer reflections than the path-traced one.
 - No compute shaders in the RHI; one frame in flight; all buffers

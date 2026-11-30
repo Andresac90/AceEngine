@@ -72,24 +72,13 @@ float4 fsMain(FullscreenVertex i) : SV_Target0 {
       else if (normalEdge > 0.4) color *= 1.0 + data.highlightStrength;
     }
   }
-  // Limited palette: snap to the nearest palette color, with ordered dithering
-  // on the low-resolution pixel grid. Compared in sRGB, which is closer to how
-  // differences are perceived than linear light.
+  // Limited palette: snap to the palette, pattern-dithered on the low-resolution
+  // pixel grid. Compared in sRGB, which is closer to how differences are
+  // perceived than linear light.
   int count = int(data.paletteColorCount);
   if (count > 0 && !done) {
     float ditherAmount = final && !isSky ? 0.0 : data.ditherAmount; // full-resolution sprites: no screen-space dither
-    float3 c = linearToSrgb(color) + (bayer4(sp) - 0.5) * ditherAmount * 0.12;
-    float best = 1e9;
-    float3 chosen = c;
-    for (int k = 0; k < count; k++) {
-      float3 diff = data.palette[k].rgb - c;
-      float dist = dot(diff * diff, float3(0.30, 0.59, 0.11));
-      if (dist < best) {
-        best = dist;
-        chosen = data.palette[k].rgb;
-      }
-    }
-    color = srgbToLinear(chosen);
+    color = srgbToLinear(snapToPalette(linearToSrgb(color), data.palette, count, bayer4(sp), ditherAmount));
   }
   return float4(color, 1.0);
 }

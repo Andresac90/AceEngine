@@ -20,6 +20,38 @@ float banded(float v, float bands, float jitter) {
   return bands > 0.5 ? clamp(ceil(v * bands - 0.001 + jitter), 0.0, bands) / bands : v;
 }
 
+// The palette color nearest to `c` (both sRGB), by squared difference weighted
+// by how strongly the eye sees each channel.
+float3 nearestPaletteColor(float3 c, float4 palette[64], int count) {
+  float best = 1e9;
+  float3 chosen = c;
+  for (int k = 0; k < count; k++) {
+    float3 d = palette[k].rgb - c;
+    float dist = dot(d * d, float3(0.30, 0.59, 0.11));
+    if (dist < best) {
+      best = dist;
+      chosen = palette[k].rgb;
+    }
+  }
+  return chosen;
+}
+
+// Limited palette with pattern dithering: a color between two palette colors
+// comes out as an ordered pattern of both, in the proportion that mixes back
+// to it (Yliluoma's / Knoll's pattern dithering, reduced to two colors). That
+// is how pixel art shows tints its palette lacks: pale pink ice reflecting red
+// fans becomes grey with red pixels, where the nearest color alone is plain grey.
+// `c` is sRGB; `threshold` 0..1 from bayer4; `amount` 0..1 scales the pattern
+// (0: nearest color only, 1: the full mix).
+float3 snapToPalette(float3 c, float4 palette[64], int count, float threshold, float amount) {
+  float3 a = nearestPaletteColor(c, palette, count);
+  // The second color lies where the snap error points: nearest to c pushed
+  // as far again past a.
+  float3 b = nearestPaletteColor(c + (c - a), palette, count);
+  float3 ab = b - a;
+  float share = saturate(dot(c - a, ab) / max(dot(ab, ab), 1e-6)); // how much of b mixes into c
+  return threshold < share * amount ? b : a;
+}
 
 // Ramp shading: find the palette entry nearest to the surface color, then move
 // along its row: towards the darker (usually cooler) end as light falls off,
