@@ -62,11 +62,6 @@ float sunVisibility(float3 worldPos, float3 n) {
   return lp.z - 0.0015 > occluder ? 0.0 : 1.0;
 }
 
-// Toon bands (none if bands is 0) with ordered dithering between them.
-float banded(float v, float bands, float jitter) {
-  return bands > 0.5 ? clamp(ceil(v * bands - 0.001 + jitter), 0.0, bands) / bands : v;
-}
-
 FsOut fsMain(VsOut i) {
   float3 n = normalize(i.normal);
   uint tw, th;

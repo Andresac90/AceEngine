@@ -8,6 +8,14 @@ float bayer4(int2 p) {
   return (m[(p.x & 3) + (p.y & 3) * 4] + 0.5) / 16.0;
 }
 
+// Toon shading: rounds a light amount 0..1 UP to one of `bands` levels, so
+// light falls off in hard steps. `jitter` (-0.5..0.5 of a band, from bayer4)
+// moves the step edges per pixel: ordered dithering between bands. bands = 0
+// keeps the smooth value. Example: bands 3, v 0.5, jitter 0 -> 2/3.
+float banded(float v, float bands, float jitter) {
+  return bands > 0.5 ? clamp(ceil(v * bands - 0.001 + jitter), 0.0, bands) / bands : v;
+}
+
 // Exact sRGB encoding: the palette lookup needs exact round trips, or close
 // colors (light stone vs pale sky) get confused.
 float linearToSrgb(float c) {

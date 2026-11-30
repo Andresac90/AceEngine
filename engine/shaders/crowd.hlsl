@@ -58,10 +58,6 @@ VsOut vsMain(uint vid : SV_VertexID) {
   return o;
 }
 
-float banded(float v, float bands, float jitter) {
-  return bands > 0.5 ? clamp(ceil(v * bands - 0.001 + jitter), 0.0, bands) / bands : v;
-}
-
 FsOut fsMain(VsOut i) {
   float3 n = normalize(i.normal);
   // Texel-space lighting in rest space: the texel grid (texelsPerUnit) is

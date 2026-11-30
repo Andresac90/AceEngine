@@ -2,23 +2,13 @@
 // output image. Adds sky, depth/normal outlines and tone mapping, and performs
 // the hard-pixel upscale with a sub-texel scroll offset for smooth camera motion.
 #include "common.hlsli"
-
+#include "fullscreen.hlsli"
 
 [[vk::binding(0, 0)]] ConstantBuffer<PresentData> data : register(b0, space0);
 [[vk::binding(1, 0)]] Texture2D colorTexture : register(t1, space0);
 [[vk::binding(2, 0)]] Texture2D normalDepthTexture : register(t2, space0);
 
-struct VsOut {
-  float4 position : SV_Position;
-  float2 uv : TEXCOORD0;
-};
-
-VsOut vsMain(uint id : SV_VertexID) {
-  VsOut o;
-  o.uv = float2((id << 1) & 2, id & 2);
-  o.position = float4(o.uv.x * 2.0 - 1.0, 1.0 - o.uv.y * 2.0, 0.0, 1.0);
-  return o;
-}
+FullscreenVertex vsMain(uint id : SV_VertexID) { return fullscreenTriangle(id); }
 
 float3 rayDirection(float2 uv) { // uv 0..1 across the scene targets, y down
   float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
@@ -32,7 +22,7 @@ float3 tonemap(float3 c) {
   return c / (1.0 + max(c.r, max(c.g, c.b)) * 0.25); // gentle shoulder, keeps flat colors flat
 }
 
-float4 fsMain(VsOut i) : SV_Target0 {
+float4 fsMain(FullscreenVertex i) : SV_Target0 {
   uint w, h;
   colorTexture.GetDimensions(w, h);
   int2 size = int2(w, h);

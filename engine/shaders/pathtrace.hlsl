@@ -8,6 +8,7 @@
 // gathered at the texel centre with a per-texel random seed, so soft shadows
 // and bounce light land on the texture's pixel grid instead of the screen's.
 #include "common.hlsli"
+#include "fullscreen.hlsli"
 #include "crowd.hlsli"
 
 [[vk::binding(0, 0)]] ConstantBuffer<TraceData> data : register(b0, space0);
@@ -43,10 +44,6 @@ static const uint kRayCrowdProxies = 4;
 static const uint kRayTrackCrowd = 8;
 static const uint kProxyTri = 0xFFFFFFFEu; // Hit.tri of a proxy hit
 
-struct VsOut {
-  float4 position : SV_Position;
-  float2 uv : TEXCOORD0;
-};
 // Light and surface are kept apart so the light can be denoised without
 // blurring textures (pt_denoise.hlsl), and palette ramps are chosen from the
 // denoised light (pt_compose.hlsl).
@@ -57,12 +54,7 @@ struct FsOut {
   float4 emission : SV_Target3;    // light the surface gives off itself
 };
 
-VsOut vsMain(uint id : SV_VertexID) {
-  VsOut o;
-  o.uv = float2((id << 1) & 2, id & 2);
-  o.position = float4(o.uv.x * 2.0 - 1.0, 1.0 - o.uv.y * 2.0, 0.0, 1.0);
-  return o;
-}
+FullscreenVertex vsMain(uint id : SV_VertexID) { return fullscreenTriangle(id); }
 
 uint pcg(inout uint state) {
   state = state * 747796405u + 2891336453u;
@@ -112,14 +104,40 @@ struct Hit {
   bool crossedCrowd; // kRayTrackCrowd: a person's box lies in front of the hit
 };
 
-// Entry distance into the box, or a huge number on a miss.
+// boxEntry's answer when the ray misses the box (any real distance is smaller).
+static const float kMissed = 1e30;
+
+// Distance at which the ray enters the box (0 if it starts inside), or kMissed.
 float boxEntry(float3 origin, float3 invDir, float3 bmin, float3 bmax, float tMax) {
   float3 t0 = (bmin - origin) * invDir;
   float3 t1 = (bmax - origin) * invDir;
   float3 lo = min(t0, t1), hi = max(t0, t1);
   float tNear = max(max(lo.x, lo.y), max(lo.z, 0.0));
   float tFar = min(min(hi.x, hi.y), min(hi.z, tMax));
-  return tNear <= tFar ? tNear : 1e30;
+  return tNear <= tFar ? tNear : kMissed;
+}
+
+// Moller-Trumbore ray/triangle test. The triangle is corner v0 plus edges e1
+// and e2. True when the ray's line crosses the triangle; then t is the distance
+// along `dir` and (u, v) the barycentric weights of corners 1 and 2. The caller
+// checks t against its range. `parallel`: |det| below this means the ray runs
+// along the triangle's plane (no single crossing point).
+bool rayTriangle(float3 origin, float3 dir, float3 v0, float3 e1, float3 e2, float parallel, out float t, out float u, out float v) {
+  t = 0.0;
+  v = 0.0;
+  float3 p = cross(dir, e2);
+  float det = dot(e1, p);
+  u = 0.0;
+  if (abs(det) < parallel) return false;
+  float inv = 1.0 / det;
+  float3 s = origin - v0;
+  u = dot(s, p) * inv;
+  if (u < 0.0 || u > 1.0) return false;
+  float3 q = cross(s, e1);
+  v = dot(dir, q) * inv;
+  if (v < 0.0 || u + v > 1.0) return false;
+  t = dot(e2, q) * inv;
+  return true;
 }
 
 // One rest-pose part: the ray is already in that part's rest space. A rigid
@@ -133,7 +151,7 @@ bool tracePart(uint root, float3 origin, float3 dir, uint rayFlags, inout Hit hi
   stack[sp++] = root;
   while (sp > 0) {
     BvhNode node = crowdNodes[stack[--sp]];
-    if (boxEntry(origin, invDir, node.boxMin, node.boxMax, hit.t) > 1e29) continue;
+    if (boxEntry(origin, invDir, node.boxMin, node.boxMax, hit.t) >= kMissed) continue;
     uint first = node.leftFirst, count = node.count;
     if (count == 0) {
       if (sp < 14) { stack[sp++] = first + 1; stack[sp++] = first; }
@@ -141,17 +159,8 @@ bool tracePart(uint root, float3 origin, float3 dir, uint rayFlags, inout Hit hi
     }
     for (uint i = first; i < first + count; i++) {
       CrowdTriangle tri = crowdTris[i];
-      float3 p = cross(dir, tri.e2);
-      float det = dot(tri.e1, p);
-      if (abs(det) < 1e-12) continue;
-      float inv = 1.0 / det;
-      float3 s = origin - tri.v0;
-      float u = dot(s, p) * inv;
-      if (u < 0.0 || u > 1.0) continue;
-      float3 q = cross(s, tri.e1);
-      float v = dot(dir, q) * inv;
-      if (v < 0.0 || u + v > 1.0) continue;
-      float t = dot(tri.e2, q) * inv;
+      float t, u, v;
+      if (!rayTriangle(origin, dir, tri.v0, tri.e1, tri.e2, 1e-12, t, u, v)) continue; // rest space: small parts, tiny det
       if (t <= 1e-4 || t >= hit.t) continue;
       hit.t = t;
       hit.tri = i;
@@ -193,7 +202,7 @@ bool traceMember(uint mi, float3 origin, float3 dir, uint rayFlags, inout Hit hi
     // evaluation and the triangles.
     uint box = crowdBoneBox(anim, bone);
     float tBox = boxEntry(oc, invDc, crowdTable[box].xyz, crowdTable[box + 1u].xyz, hit.t);
-    if (tBox > 1e29) continue;
+    if (tBox >= kMissed) continue;
     if ((rayFlags & (kRayAnyHit | kRayCrowdProxies)) != 0) {
       // Shadow and bounce rays stop at the box itself (a proxy, see
       // kRayCrowdProxies). A ray starting inside it (leaving this part) passes through.
@@ -233,7 +242,7 @@ bool traceCrowd(float3 origin, float3 dir, uint rayFlags, inout Hit hit) {
     int sp = 0;
     BvhNode r = crowdNodes[root];
     float tr = boxEntry(origin, invDir, r.boxMin, r.boxMax, hit.t);
-    if (tr > 1e29) continue;
+    if (tr >= kMissed) continue;
     stack[sp] = root;
     stackT[sp++] = tr;
     while (sp > 0) {
@@ -250,8 +259,8 @@ bool traceCrowd(float3 origin, float3 dir, uint rayFlags, inout Hit hit) {
           float tt = ta; ta = tb; tb = tt;
           na = first + 1; nb = first;
         }
-        if (tb < 1e29 && sp < 31) { stack[sp] = nb; stackT[sp++] = tb; }
-        if (ta < 1e29 && sp < 31) { stack[sp] = na; stackT[sp++] = ta; }
+        if (tb < kMissed && sp < 31) { stack[sp] = nb; stackT[sp++] = tb; }
+        if (ta < kMissed && sp < 31) { stack[sp] = na; stackT[sp++] = ta; }
         continue;
       }
       if ((rayFlags & kRayTrackCrowd) != 0) hit.crossedCrowd = true; // this person's box lies in front of the closest hit so far
@@ -287,7 +296,7 @@ bool trace(float3 origin, float3 dir, float tMax, uint rayFlags, out Hit hit) {
   BvhNode root = nodes[0];
   stack[0] = 0;
   stackT[0] = 0.0;
-  if (boxEntry(origin, invDir, root.boxMin, root.boxMax, hit.t) <= 1e29) {
+  if (boxEntry(origin, invDir, root.boxMin, root.boxMax, hit.t) < kMissed) {
     stack[sp] = 0;
     stackT[sp++] = 0.0;
   }
@@ -306,24 +315,14 @@ bool trace(float3 origin, float3 dir, float tMax, uint rayFlags, out Hit hit) {
         float tt = ta; ta = tb; tb = tt;
         na = first + 1; nb = first;
       }
-      if (tb < 1e29 && sp < 47) { stack[sp] = nb; stackT[sp++] = tb; }
-      if (ta < 1e29 && sp < 47) { stack[sp] = na; stackT[sp++] = ta; }
+      if (tb < kMissed && sp < 47) { stack[sp] = nb; stackT[sp++] = tb; }
+      if (ta < kMissed && sp < 47) { stack[sp] = na; stackT[sp++] = ta; }
       continue;
     }
     for (uint i = first; i < first + count; i++) {
       Triangle tri = triangles[i];
-      // Moller-Trumbore
-      float3 p = cross(dir, tri.e2);
-      float det = dot(tri.e1, p);
-      if (abs(det) < 1e-9) continue;
-      float inv = 1.0 / det;
-      float3 s = origin - tri.v0;
-      float u = dot(s, p) * inv;
-      if (u < 0.0 || u > 1.0) continue;
-      float3 q = cross(s, tri.e1);
-      float v = dot(dir, q) * inv;
-      if (v < 0.0 || u + v > 1.0) continue;
-      float t = dot(tri.e2, q) * inv;
+      float t, u, v;
+      if (!rayTriangle(origin, dir, tri.v0, tri.e1, tri.e2, 1e-9, t, u, v)) continue;
       if (t <= 1e-4 || t >= hit.t) continue;
       if ((rayFlags & kRaySkipSprites) != 0 && (tri.flags & kTriSprite) != 0) continue;
       // Sprites: transparent texels let the ray through.
@@ -339,7 +338,6 @@ bool trace(float3 origin, float3 dir, float tMax, uint rayFlags, out Hit hit) {
   if (traceCrowd(origin, dir, rayFlags, hit)) found = true;
   return found;
 }
-
 
 float3 shadingNormal(Triangle tri, Hit hit, float3 dir) {
   float3 n = normalize(tri.n0 * (1.0 - hit.u - hit.v) + tri.n1 * hit.u + tri.n2 * hit.v);
@@ -519,7 +517,7 @@ float3 directLight(float3 pos, float3 n, bool sprite, bool bandIt, inout uint rn
     Hit sh;
     if (!trace(pos + offset, data.sunDirection, 1e30, kRayAnyHit, sh)) {
       float direct = ndl;
-      if (bandIt && bands > 0.5 && !sprite) direct = ceil(ndl * bands - 0.001) / bands;
+      if (bandIt && !sprite) direct = banded(ndl, bands, 0.0);
       radiance += data.sunColor * direct * 0.318;
     }
   }
@@ -559,7 +557,7 @@ float3 directLight(float3 pos, float3 n, bool sprite, bool bandIt, inout uint rn
     Hit lh;
     if (trace(pos + (sprite ? toLamp * 0.75 : n * 1e-3), toLamp, max(dist - (sprite ? 0.76 : 2e-3), 1e-3), kRayAnyHit, lh)) continue;
     float amount = facing * fade * fade;
-    if (bandIt && bands > 0.5 && !sprite) amount = ceil(amount * bands - 0.001) / bands;
+    if (bandIt && !sprite) amount = banded(amount, bands, 0.0);
     radiance += data.pointLights[k].color * amount * 0.318 * lampWeight;
   }
   uint lightCount = data.emissiveTriangleCount;
@@ -586,7 +584,7 @@ float3 directLight(float3 pos, float3 n, bool sprite, bool bandIt, inout uint rn
   return radiance;
 }
 
-FsOut fsMain(VsOut i) {
+FsOut fsMain(FullscreenVertex i) {
   float2 ndc = float2(i.uv.x * 2.0 - 1.0, 1.0 - i.uv.y * 2.0);
   float4 nearP = mul(data.invViewProj, float4(ndc, 0.0, 1.0));
   float4 farP = mul(data.invViewProj, float4(ndc, 1.0, 1.0));
