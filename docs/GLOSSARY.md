@@ -31,7 +31,7 @@ Contents:
 | Cutout (alpha test) | Treating a texel as either fully visible or fully invisible (no half-transparency). Pixel art needs hard edges. *Sprites, ferns.* |
 | sRGB | The standard way colors are stored in image files and sent to monitors: brightness is encoded non-linearly so dark tones get more precision. *Textures, scene colors and the screen are sRGB.* |
 | Linear light | Color values proportional to real light energy. Lighting math (adding and multiplying light) is only correct in linear space. *All shading in AceEngine is linear; `toLinear` and `linearToSrgb` convert.* |
-| Gamma | The curve that converts between linear and sRGB (roughly a power of 2.2). |
+| Gamma / sRGB curve | The curve that converts between linear and sRGB. Close to a power of 2.2 in the mid-tones but linear near black; AceEngine uses the exact curve everywhere (`srgbToLinear`, `linearToSrgb`). |
 | HDR (high dynamic range) | Color values allowed to go above 1.0 (brighter than white) during rendering. *Scene targets are RGBA16F, 16-bit floats.* |
 | Tone mapping | Squeezing HDR values back into the 0..1 range a screen can show. *`present.hlsl`: exposure, then a gentle shoulder.* |
 | Exposure | A brightness multiplier applied before tone mapping. *Render Setting `exposure`.* |

@@ -62,7 +62,7 @@ float4 fsMain(FullscreenVertex i) : SV_Target0 {
         chosen = data.palette[k].rgb;
       }
     }
-    color = pow(chosen, 2.2);
+    color = srgbToLinear(chosen);
   }
   return float4(color, 1.0);
 }

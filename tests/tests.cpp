@@ -380,7 +380,20 @@ static void testCrowd() {
   if (outside) printf("  %d of %d sampled pose vertices left their bounds\n", outside, tested);
 }
 
+// Exact sRGB curves (core/math.h; shaders/color.hlsli is the same math).
+static void testSrgb() {
+  CHECK(fabsf(srgbToLinear(0.5f) - 0.2140411f) < 1e-6f);   // reference value of the sRGB standard
+  CHECK(fabsf(srgbToLinear(0.02f) - 0.0015480f) < 1e-6f);  // linear segment near black (pow 2.2 gives 0.00018)
+  CHECK(srgbToLinear(0.0f) == 0.0f && srgbToLinear(1.0f) == 1.0f);
+  for (int i = 0; i <= 255; i++) { // every 8-bit value survives a round trip
+    f32 c = (f32)i / 255.0f;
+    CHECK((int)(linearToSrgb(srgbToLinear(c)) * 255.0f + 0.5f) == i);
+  }
+  CHECK(toLinear(vec3(2.0f)).r > 1.0f); // light colors above 1 keep growing
+}
+
 int main() {
+  testSrgb();
   testSceneRoundTrip();
   testSceneTolerantLoad();
   testHierarchy();

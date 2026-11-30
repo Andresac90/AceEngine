@@ -83,7 +83,7 @@ float3 surfaceColor(Triangle t, float u, float v) {
   float packed[3] = {t.packedColor0, t.packedColor1, t.packedColor2};
   for (int k = 0; k < 3; k++) {
     uint bits = uint(packed[k]);
-    c[k] = pow(float3(bits & 255u, (bits >> 8) & 255u, (bits >> 16) & 255u) / 255.0, 2.2);
+    c[k] = srgbToLinear(float3(bits & 255u, (bits >> 8) & 255u, (bits >> 16) & 255u) / 255.0);
   }
   return t.color.rgb * (c[0] * (1.0 - u - v) + c[1] * u + c[2] * v);
 }
@@ -518,7 +518,7 @@ float3 directLight(float3 pos, float3 n, bool sprite, bool bandIt, inout uint rn
     if (!trace(pos + offset, data.sunDirection, 1e30, kRayAnyHit, sh)) {
       float direct = ndl;
       if (bandIt && !sprite) direct = banded(ndl, bands, 0.0);
-      radiance += data.sunColor * direct * 0.318;
+      radiance += data.sunColor * direct * kInvPi;
     }
   }
   // Up to 4 point lights: every one is shadow-tested. More (an arena's
@@ -533,7 +533,7 @@ float3 directLight(float3 pos, float3 n, bool sprite, bool bandIt, inout uint rn
     for (int k = 0; k < lampCount; k++) {
       float d = length(data.pointLights[k].position - pos);
       float f = saturate(1.0 - d / data.pointLights[k].range);
-      weights[k] = f * f * dot(data.pointLights[k].color, float3(0.2126, 0.7152, 0.0722)) + 1e-6;
+      weights[k] = f * f * luminance(data.pointLights[k].color) + 1e-6;
       sum += weights[k];
     }
     float r = rand(rng) * sum;
@@ -558,7 +558,7 @@ float3 directLight(float3 pos, float3 n, bool sprite, bool bandIt, inout uint rn
     if (trace(pos + (sprite ? toLamp * 0.75 : n * 1e-3), toLamp, max(dist - (sprite ? 0.76 : 2e-3), 1e-3), kRayAnyHit, lh)) continue;
     float amount = facing * fade * fade;
     if (bandIt && !sprite) amount = banded(amount, bands, 0.0);
-    radiance += data.pointLights[k].color * amount * 0.318 * lampWeight;
+    radiance += data.pointLights[k].color * amount * kInvPi * lampWeight;
   }
   uint lightCount = data.emissiveTriangleCount;
   if (lightCount > 0) {
@@ -577,7 +577,7 @@ float3 directLight(float3 pos, float3 n, bool sprite, bool bandIt, inout uint rn
       Hit lh;
       if (!trace(pos + (sprite ? toLight * 0.75 : n * 1e-3), toLight, dist - (sprite ? 0.76 : 2e-3), kRayAnyHit, lh)) {
         float3 glow = lt.emissive * texelColor(lt, texelAt(lt, lp, 1.0 - su, bv)).rgb;
-        radiance += glow * (cosSurface * cosLight / dist2 * light.area / light.probability * 0.318);
+        radiance += glow * (cosSurface * cosLight / dist2 * light.area / light.probability * kInvPi);
       }
     }
   }

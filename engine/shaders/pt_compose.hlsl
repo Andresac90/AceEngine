@@ -20,7 +20,7 @@ float4 fsMain(FullscreenVertex i) : SV_Target0 {
   float4 albedo = albedoTexture.Load(p);
   float3 color = albedo.rgb * light;
   if (data.rampShadingOn != 0 && albedo.a > 0.5) {
-    float amount = dot(light, float3(0.2126, 0.7152, 0.0722)) / max(data.fullyLitLuminance, 1e-4);
+    float amount = luminance(light) / max(data.fullyLitLuminance, 1e-4);
     color = rampShade(paletteTexture, albedo.rgb, amount, int(data.rampShadowSteps));
   }
   return float4(color + emissionTexture.Load(p).rgb, 1.0);

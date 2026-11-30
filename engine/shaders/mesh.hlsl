@@ -42,7 +42,7 @@ VsOut vsMain(VsIn v) {
   o.position = mul(frame.viewProj, world);
   o.normal = mul(draw.normalMatrix, float4(v.normal, 0.0)).xyz;
   o.uv = v.uv * draw.uvRect.zw + draw.uvRect.xy;
-  o.color = float4(pow(v.color.rgb, 2.2), v.color.a) * draw.color; // vertex colors are sRGB-encoded
+  o.color = float4(srgbToLinear(v.color.rgb), v.color.a) * draw.color; // vertex colors are sRGB-encoded
   o.viewDepth = -mul(frame.view, world).z;
   o.worldPos = world.xyz;
   return o;
@@ -120,12 +120,12 @@ FsOut fsMain(VsOut i) {
     float facing = sprite ? 1.0 : saturate(dot(n, toLamp / max(dist, 1e-4)));
     radiance += frame.pointLights[k].color * banded(facing * fade * fade, bands, jitter);
   }
-  float3 lit = albedo.rgb * (frame.ambient + radiance * (sprite ? 0.25 : 0.318));
+  float3 lit = albedo.rgb * (frame.ambient + radiance * (sprite ? 0.25 : kInvPi));
   if (frame.rampShadingOn != 0 && !sprite) {
     // Ramp shading takes an amount of light. Fully lit = a white light of
     // intensity 3 (a typical daytime sun), so a dim night sun or a far torch
     // lands on the darker colors of each ramp.
-    float amount = dot(radiance, float3(0.2126, 0.7152, 0.0722)) / 3.0;
+    float amount = luminance(radiance) / 3.0;
     lit = rampShade(paletteTexture, albedo.rgb, amount, int(frame.rampShadowSteps)); // sprites keep their drawn colors
   }
   FsOut o;

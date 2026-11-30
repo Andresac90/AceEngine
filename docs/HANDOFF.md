@@ -432,9 +432,19 @@ Pitfalls already hit:
   path tracer) must restart when it did not draw the previous frame: other
   modes draw into the same targets, and recreated targets can reuse handle ids,
   so comparing ids/sizes is not enough (`PathTracer::render`, autotest step 44).
-- Textures are sRGB-typed, so shader `Load`s return *linear* values. Compare
-  palette colors after `linearToSrgb` (exactly, not `pow(1/2.2)`), or close
-  colors swap ramps.
+- Textures are sRGB-typed, so shader `Load`s return *linear* values. Convert
+  with `srgbToLinear` / `linearToSrgb` (exact curves, `shaders/color.hlsli` and
+  `core/math.h`), never `pow(c, 2.2)`: close palette colors swap ramps.
+- CPU-to-GPU structs live only in `shaders/shader_types.h`. A float3 must
+  start a 16-byte row: after a scalar, HLSL packs it into the same row but
+  std140 (Vulkan, Metal) moves it to the next, shifting everything after it
+  (this broke every point light on Vulkan once). `spirv-dis x.spv | grep
+  Offset` shows the offsets the GPU will use.
+- A build that stops at a compile error leaves the old executables in place:
+  screenshots then run old C++ with new shaders. Check the build finished
+  before trusting an image.
+- slangc accepts some names HLSL reserves (`triangle`): lint every shader
+  with `glslangValidator -D -V -e fsMain -S frag f.hlsl` (and `vsMain`/`vert`).
 - macOS stops giving drawables to a window that cannot be seen (display asleep,
   hidden, other Space): `nextDrawable` waits a second and returns nil. Anything
   automated must use `beginFrame(false)` with a hidden window.

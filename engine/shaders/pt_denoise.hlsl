@@ -14,14 +14,13 @@ FullscreenVertex vsMain(uint id : SV_VertexID) { return fullscreenTriangle(id); 
 
 float4 fsMain(FullscreenVertex i) : SV_Target0 {
   static const float kernel[5] = {1.0 / 16.0, 1.0 / 4.0, 3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0};
-  static const float3 lumaWeights = float3(0.2126, 0.7152, 0.0722);
-  int2 p = int2(i.position.xy);
+    int2 p = int2(i.position.xy);
   float4 nd = normalDepth.Load(int3(p, 0));
   float4 centre = lightIn.Load(int3(p, 0));
   if (nd.w > kSkyDepth) return centre;
   int step = int(data.tapSpacing);
   int2 lo = int2(data.regionOrigin), hi = int2(data.regionOrigin + data.regionSize) - 1; // never cross into another cube face
-  float luma = dot(centre.rgb, lumaWeights);
+  float luma = luminance(centre.rgb);
   // Noise falls as 1 / sqrt(frames averaged), and so does the tolerance: a
   // pixel with little history (just uncovered, or on a moving person) is
   // smoothed hard, a converged one hardly at all.
@@ -36,7 +35,7 @@ float4 fsMain(FullscreenVertex i) : SV_Target0 {
       float4 qlight = lightIn.Load(int3(q, 0));
       float facing = pow(saturate(dot(nd.xyz, qnd.xyz)), 64.0);
       float depth = exp(-abs(qnd.w - nd.w) / (0.05 * nd.w * float(step) + 1e-3));
-      float bright = exp(-abs(dot(qlight.rgb, lumaWeights) - luma) / tolerance);
+      float bright = exp(-abs(luminance(qlight.rgb) - luma) / tolerance);
       float w = kernel[dx + 2] * kernel[dy + 2] * facing * depth * bright;
       sum += qlight.rgb * w;
       weights += w;

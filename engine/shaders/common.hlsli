@@ -1,6 +1,7 @@
 // Shared helpers for every scene shader. The data structs (FrameData,
 // DrawData, Atmosphere, ...) are in shader_types.h, shared with the C++ side.
 #include "shader_types.h"
+#include "color.hlsli"
 
 // 4x4 ordered-dither threshold in 0..1 for an integer coordinate.
 float bayer4(int2 p) {
@@ -16,13 +17,6 @@ float banded(float v, float bands, float jitter) {
   return bands > 0.5 ? clamp(ceil(v * bands - 0.001 + jitter), 0.0, bands) / bands : v;
 }
 
-// Exact sRGB encoding: the palette lookup needs exact round trips, or close
-// colors (light stone vs pale sky) get confused.
-float linearToSrgb(float c) {
-  c = saturate(c);
-  return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
-}
-float3 linearToSrgb(float3 c) { return float3(linearToSrgb(c.r), linearToSrgb(c.g), linearToSrgb(c.b)); }
 
 // Ramp shading: find the palette entry nearest to the surface color, then move
 // along its row: towards the darker (usually cooler) end as light falls off,
@@ -40,7 +34,7 @@ float3 rampShade(Texture2D palette, float3 albedoLinear, float light, int steps)
       float4 p = palette.Load(int3(x, y, 0));
       if (p.a < 0.5) continue;
       float3 d = linearToSrgb(p.rgb) - c;
-      float dist = dot(d * d, float3(0.30, 0.59, 0.11));
+      float dist = dot(d * d, float3(0.30, 0.59, 0.11)); // squared distance, weighted by how strongly the eye sees each channel
       if (dist < best) {
         best = dist;
         at = int2(x, y);

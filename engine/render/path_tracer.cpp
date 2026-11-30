@@ -517,7 +517,7 @@ void PathTracer::render(CommandList& cmd, Scene& scene, Assets& assets, const ma
   // path: a white surface facing an intensity-3 white light (0.954), plus what a
   // typical daytime sky adds by bouncing (~0.25). A dim night then lands on the
   // dark end of each ramp instead of being stretched to full brightness.
-  f32 fullyLit = 3.0f * 0.318f + 0.25f;
+  f32 fullyLit = 3.0f * glm::one_over_pi<f32>() + 0.25f;
   bool ramps = scene.settings.rampShading && !scene.settings.palette.empty();
   d.rampShadingOn = ramps;
   d.rampShadowSteps = (u32)glm::clamp(scene.settings.rampShadowSteps, 0, 15);

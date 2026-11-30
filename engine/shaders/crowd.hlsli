@@ -125,5 +125,5 @@ float3 crowdDirToCharacter(CrowdMember m, float3 d) {
 // primary/secondary/accent. Returns linear color.
 float3 crowdColor(float code, CrowdMember m) {
   uint rgb = code >= 0.0 ? uint(code) : (code > -1.5 ? m.primaryColor : (code > -2.5 ? m.secondaryColor : m.accentColor));
-  return pow(float3((rgb >> 16) & 255u, (rgb >> 8) & 255u, rgb & 255u) / 255.0, 2.2);
+  return srgbToLinear(float3((rgb >> 16) & 255u, (rgb >> 8) & 255u, rgb & 255u) / 255.0);
 }

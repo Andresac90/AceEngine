@@ -50,9 +50,15 @@ Identical on every backend:
 - All shading is in linear light. Render targets and the backbuffer are sRGB
   or float. Colors stored in scenes and shown in the editor are sRGB and
   converted with `toLinear` on the CPU. Textures are sRGB-typed, so shader
-  loads return linear values.
-- Uniform structs mirrored between C++ and HLSL contain only `mat4`/`vec4`
-  members, so std140/HLSL packing rules cannot disagree.
+  loads return linear values. Every conversion uses the exact sRGB curve
+  (`core/math.h`, `shaders/color.hlsli`), the one texture hardware applies,
+  never `pow(c, 2.2)`: that approximation is off by up to 8x in the darks, so
+  a color differed between a texture and a material and dark palette ramps
+  snapped to the wrong neighbour (fixed 2026-11-30).
+- Every struct the CPU writes for the GPU is defined once, in
+  `engine/shaders/shader_types.h`, which both C++ (`ace::gpu`) and HLSL
+  include. Its header comment gives the 16-byte row rule that keeps HLSL and
+  std140 offsets equal; the C++ side static_asserts the sizes.
 
 ## 3. RHI and backends
 

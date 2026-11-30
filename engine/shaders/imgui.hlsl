@@ -1,6 +1,7 @@
 // Editor UI (Dear ImGui) and any other screen-space textured triangles
 // (screen text). UiData is in shader_types.h.
 #include "shader_types.h"
+#include "color.hlsli"
 [[vk::binding(0, 0)]] ConstantBuffer<UiData> ui : register(b0, space0);
 [[vk::binding(0, 1)]] Texture2D uiTexture : register(t0, space1);
 [[vk::binding(1, 1)]] SamplerState uiSampler : register(s1, space1);
@@ -21,7 +22,7 @@ VsOut vsMain(VsIn v) {
   o.position = float4(v.position * ui.scale + ui.offset, 0.0, 1.0);
   o.uv = v.uv;
   // UI colors are authored in sRGB; the render targets are sRGB, so linearize.
-  o.color = float4(pow(v.color.rgb, 2.2), v.color.a);
+  o.color = float4(srgbToLinear(v.color.rgb), v.color.a);
   return o;
 }
 

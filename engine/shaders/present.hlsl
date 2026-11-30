@@ -78,7 +78,7 @@ float4 fsMain(FullscreenVertex i) : SV_Target0 {
   int count = int(data.paletteColorCount);
   if (count > 0 && !done) {
     float ditherAmount = final && !isSky ? 0.0 : data.ditherAmount; // full-resolution sprites: no screen-space dither
-    float3 c = pow(saturate(color), 1.0 / 2.2) + (bayer4(sp) - 0.5) * ditherAmount * 0.12;
+    float3 c = linearToSrgb(color) + (bayer4(sp) - 0.5) * ditherAmount * 0.12;
     float best = 1e9;
     float3 chosen = c;
     for (int k = 0; k < count; k++) {
@@ -89,7 +89,7 @@ float4 fsMain(FullscreenVertex i) : SV_Target0 {
         chosen = data.palette[k].rgb;
       }
     }
-    color = pow(chosen, 2.2);
+    color = srgbToLinear(chosen);
   }
   return float4(color, 1.0);
 }

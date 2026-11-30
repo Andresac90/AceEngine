@@ -91,9 +91,9 @@ FsOut fsMain(VsOut i) {
     float facing = saturate(dot(n, toLamp / max(dist, 1e-4)));
     radiance += frame.pointLights[k].color * banded(facing * fade * fade, bands, jitter);
   }
-  float3 lit = i.color * (frame.ambient + radiance * 0.318);
+  float3 lit = i.color * (frame.ambient + radiance * kInvPi);
   if (frame.rampShadingOn != 0) {
-    float amount = dot(radiance, float3(0.2126, 0.7152, 0.0722)) / 3.0;
+    float amount = luminance(radiance) / 3.0;
     lit = rampShade(paletteTexture, i.color, amount, int(frame.rampShadowSteps));
   }
   FsOut o;
