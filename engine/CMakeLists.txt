@@ -10,6 +10,7 @@ set(ACE_SOURCES
   render/texel_splat.cpp
   script/script.cpp
   audio/audio.cpp
+  runtime/frame_capture.cpp
   runtime/project.cpp)
 
 if(ACE_RHI_METAL)

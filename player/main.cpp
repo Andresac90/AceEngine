@@ -12,6 +12,7 @@
 // Without a project_dir it runs the "project" folder next to the executable.
 #include "platform/app.h"
 #include "render/renderer.h"
+#include "runtime/frame_capture.h"
 #include "runtime/project.h"
 #include "script/script.h"
 #include <SDL3/SDL_main.h>
@@ -19,80 +20,101 @@
 
 using namespace ace;
 
-int main(int argc, char** argv) {
-  std::string projectDir, sceneOverride, screenshot, framesPrefix;
+namespace {
+
+struct Options {
+  std::string projectDir, scene, screenshot, framesPrefix;
+  AppDesc app;
   f32 fixedDt = 0.0f;
-  int frames = 0, timingFrom = -1;
+  int frames = 0;      // stop after this many frames (0 = run until closed)
+  int timingFrom = -1; // first frame to time (-1 = no timing)
   std::vector<SDL_Scancode> held;
-  AppDesc desc;
+  bool offscreen() const { return !screenshot.empty(); }
+};
+
+// Returns false (after logging why) on a bad command line.
+bool parseOptions(int argc, char** argv, Options& o) {
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
     if (a == "--backend") {
       std::string name = next();
-      if (!parseBackend(name, desc.backend)) {
+      if (!parseBackend(name, o.app.backend)) {
         ACE_ERROR("backend '%s' is unknown or not available in this build", name.c_str());
-        return 2;
+        return false;
       }
-    } else if (a == "--scene") sceneOverride = next();
-    else if (a == "--screenshot") screenshot = next();
-    else if (a == "--frames") frames = atoi(next().c_str());
-    else if (a == "--validation") desc.validation = true;
-    else if (a == "--fixed-dt") fixedDt = (f32)atof(next().c_str());
-    else if (a == "--frames-to") framesPrefix = next();
-    else if (a == "--timing") timingFrom = atoi(next().c_str());
+    } else if (a == "--scene") o.scene = next();
+    else if (a == "--screenshot") o.screenshot = next();
+    else if (a == "--frames") o.frames = atoi(next().c_str());
+    else if (a == "--validation") o.app.validation = true;
+    else if (a == "--fixed-dt") o.fixedDt = (f32)atof(next().c_str());
+    else if (a == "--frames-to") o.framesPrefix = next();
+    else if (a == "--timing") o.timingFrom = atoi(next().c_str());
     else if (a == "--hold") {
       std::string name = next();
       SDL_Scancode code = SDL_GetScancodeFromName(name.c_str());
       if (code == SDL_SCANCODE_UNKNOWN) {
         ACE_ERROR("unknown key '%s' (use SDL key names such as W, Space, Left)", name.c_str());
-        return 2;
+        return false;
       }
-      held.push_back(code);
-    }
-    else if (a[0] != '-') projectDir = a;
+      o.held.push_back(code);
+    } else if (a[0] != '-') o.projectDir = a;
     else {
       ACE_ERROR("unknown option %s", a.c_str());
-      return 2;
+      return false;
     }
   }
-  if (!screenshot.empty() && frames <= 0) frames = 8;
-  if (!framesPrefix.empty() && screenshot.empty()) screenshot = framesPrefix + "last.png";
-  bool offscreen = !screenshot.empty();
-
-  Project project;
+  if (!o.screenshot.empty() && o.frames <= 0) o.frames = 8;
+  if (!o.framesPrefix.empty() && o.screenshot.empty()) o.screenshot = o.framesPrefix + "last.png";
   // The project is looked up before SDL starts, so resolve the base path by hand.
-  if (projectDir.empty()) projectDir = std::string(SDL_GetBasePath() ? SDL_GetBasePath() : "./") + "project";
-  if (!project.load(projectDir)) return 1;
-  desc.title = project.name;
-  desc.width = project.width;
-  desc.height = project.height;
-  desc.hidden = offscreen;
+  if (o.projectDir.empty()) o.projectDir = std::string(SDL_GetBasePath() ? SDL_GetBasePath() : "./") + "project";
+  return true;
+}
+
+// Median and 90th percentile of the measured frame times.
+void printTiming(std::vector<f64> frameMs) {
+  if (frameMs.empty()) return;
+  std::sort(frameMs.begin(), frameMs.end());
+  ACE_INFO("timing: %zu frames, median %.2f ms, 90th percentile %.2f ms", frameMs.size(), frameMs[frameMs.size() / 2],
+           frameMs[std::min(frameMs.size() - 1, frameMs.size() * 9 / 10)]);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+  Options opt;
+  if (!parseOptions(argc, argv, opt)) return 2;
+  Project project;
+  if (!project.load(opt.projectDir)) return 1;
+  opt.app.title = project.name;
+  opt.app.width = project.width;
+  opt.app.height = project.height;
+  opt.app.hidden = opt.offscreen();
 
   App app;
-  if (!app.init(desc)) return 1;
-  app.fixedDt = fixedDt;
+  if (!app.init(opt.app)) return 1;
+  app.fixedDt = opt.fixedDt;
   rhi::Device& device = *app.device;
   ACE_INFO("%s running on %s", project.name.c_str(), rhi::backendName(device.backend()));
   {
     Renderer renderer(device);
     Assets assets(device, project.dir);
     Scene scene;
-    if (!scene.load(project.path(sceneOverride.empty() ? project.startScene : sceneOverride))) return 1;
+    if (!scene.load(project.path(opt.scene.empty() ? project.startScene : opt.scene))) return 1;
     ScriptSystem scripts(scene, assets, app.input);
-
-    rhi::TextureHandle shot; // offscreen target used only in --screenshot mode
-    u32 shotW = 0, shotH = 0;
-    int frame = 0;
+    FrameCapture capture; // offscreen target, used only with --screenshot / --frames-to
     std::vector<f64> frameMs;
     u64 lastTick = 0;
-    while (app.pump()) {
-      if (timingFrom >= 0) { // time from one loop start to the next
+
+    for (int frame = 0; app.pump();) {
+      if (opt.timingFrom >= 0) { // time from one loop start to the next
         u64 now = SDL_GetTicksNS();
-        if (lastTick && frame > timingFrom) frameMs.push_back((f64)(now - lastTick) / 1e6);
+        if (lastTick && frame > opt.timingFrom) frameMs.push_back((f64)(now - lastTick) / 1e6);
         lastTick = now;
       }
-      for (SDL_Scancode code : held) app.input.down[code] = true;
+
+      // Gameplay: input, scripts, level changes, then the scene's transforms.
+      for (SDL_Scancode code : opt.held) app.input.down[code] = true;
       scripts.update(app.dt);
       if (!scripts.pendingScene.empty()) {
         std::string next = std::exchange(scripts.pendingScene, std::string());
@@ -100,55 +122,43 @@ int main(int argc, char** argv) {
       }
       scene.updateTransforms();
 
-      rhi::CommandList* cmd = device.beginFrame(!offscreen);
+      // Rendering, from the scene's camera (or a default view if it has none).
+      rhi::CommandList* cmd = device.beginFrame(!opt.offscreen());
       if (!cmd) continue;
       renderer.beginFrame(app.time);
-      u32 w = device.backbufferWidth(), h = device.backbufferHeight();
       CameraView view;
-      if (!Renderer::findCamera(scene, view)) {
-        view.world = glm::inverse(glm::lookAt(vec3(8, 8, 8), vec3(0), vec3(0, 1, 0)));
-      }
-      if (!screenshot.empty()) {
-        if (!shot) {
-          shotW = w;
-          shotH = h;
-          shot = device.createTexture({w, h, rhi::Format::RGBA8_SRGB, rhi::TextureUsage_RenderTarget | rhi::TextureUsage_Sampled, "screenshot"});
-        }
-        renderer.render(*cmd, scene, assets, view, shot, rhi::Format::RGBA8_SRGB, shotW, shotH, scripts.texts);
+      if (!Renderer::findCamera(scene, view)) view.world = glm::inverse(glm::lookAt(vec3(8, 8, 8), vec3(0), vec3(0, 1, 0)));
+      if (opt.offscreen()) {
+        rhi::TextureHandle target = capture.target(device, rhi::Format::RGBA8_SRGB);
+        renderer.render(*cmd, scene, assets, view, target, rhi::Format::RGBA8_SRGB, capture.width(), capture.height(), scripts.texts);
       } else {
-        renderer.render(*cmd, scene, assets, view, device.backbuffer(), device.backbufferFormat(), w, h, scripts.texts);
+        renderer.render(*cmd, scene, assets, view, device.backbuffer(), device.backbufferFormat(), device.backbufferWidth(),
+                        device.backbufferHeight(), scripts.texts);
       }
       device.endFrame();
       scripts.gameSize = renderer.gameSize();
-      if (!framesPrefix.empty() && shot) { // every frame, for stability measurements
-        std::vector<u8> pixels;
+
+      if (!opt.framesPrefix.empty()) { // every frame, for stability measurements
         char name[32];
         snprintf(name, sizeof(name), "%04d.png", frame);
-        device.waitIdle();
-        if (!device.readTexture(shot, pixels) || !savePng(framesPrefix + name, shotW, shotH, pixels.data())) {
-          ACE_ERROR("could not write %s%s", framesPrefix.c_str(), name);
+        if (!capture.save(device, opt.framesPrefix + name)) {
+          ACE_ERROR("could not write %s%s", opt.framesPrefix.c_str(), name);
           return 1;
         }
       }
+      if (opt.frames > 0 && ++frame >= opt.frames) break;
+    }
 
-      if (frames > 0 && ++frame >= frames) break;
-    }
-    if (!frameMs.empty()) {
-      std::sort(frameMs.begin(), frameMs.end());
-      ACE_INFO("timing: %zu frames, median %.2f ms, 90th percentile %.2f ms", frameMs.size(), frameMs[frameMs.size() / 2],
-               frameMs[std::min(frameMs.size() - 1, frameMs.size() * 9 / 10)]);
-    }
-    if (!screenshot.empty() && shot) {
-      device.waitIdle();
-      std::vector<u8> pixels;
-      if (device.readTexture(shot, pixels) && savePng(screenshot, shotW, shotH, pixels.data())) {
-        ACE_INFO("wrote %s (%ux%u)", screenshot.c_str(), shotW, shotH);
-      } else {
-        ACE_ERROR("could not write screenshot %s", screenshot.c_str());
+    printTiming(frameMs);
+    if (opt.offscreen()) {
+      if (!capture.save(device, opt.screenshot)) {
+        ACE_ERROR("could not write screenshot %s", opt.screenshot.c_str());
         return 1;
       }
+      ACE_INFO("wrote %s (%ux%u)", opt.screenshot.c_str(), capture.width(), capture.height());
     }
     device.waitIdle();
+    capture.destroy(device);
   }
   return 0;
 }
