@@ -207,6 +207,26 @@ bool findSun(Scene& scene, vec3& towardsSun, vec3& color) {
   return false;
 }
 
+SceneLights gatherLights(Scene& scene, vec3 eye) {
+  SceneLights out;
+  findSun(scene, out.sunDirection, out.sunColor);
+  struct Lamp {
+    f32 distance;
+    u32 order; // scene order breaks distance ties, so the choice never depends on the sort
+    PointLight light;
+  };
+  std::vector<Lamp> lamps;
+  for (auto [e, t, l] : scene.reg.view<Transform, Light>().each()) {
+    if (!l.point) continue;
+    vec3 p = vec3(t.world[3]);
+    lamps.push_back({glm::distance(p, eye), (u32)lamps.size(), {p, std::max(l.range, 0.01f), toLinear(l.color) * l.intensity}});
+  }
+  std::sort(lamps.begin(), lamps.end(), [](const Lamp& a, const Lamp& b) { return a.distance != b.distance ? a.distance < b.distance : a.order < b.order; });
+  out.pointCount = (u32)std::min<size_t>(lamps.size(), kMaxPointLights);
+  for (u32 i = 0; i < out.pointCount; i++) out.points[i] = lamps[i].light;
+  return out;
+}
+
 Atmosphere makeAtmosphere(Scene& scene, f64 seconds) {
   const RenderSettings& s = scene.settings;
   vec3 dir, color;
@@ -295,31 +315,11 @@ f32 Renderer::fitShadowFrustum(Scene& scene, Assets& assets, vec3 lightDir, mat4
 void Renderer::drawRaster(CommandList& cmd, Scene& scene, Assets& assets, std::span<const RasterView> views, const mat4& spriteCamera) {
   if (views.empty()) return;
   FrameData frame{};
-  frame.sunDirection = glm::normalize(vec3(0.4f, 1.0f, 0.3f));
-  frame.sunColor = vec3(0.0f);
-  bool haveSun = false;
-  struct Lamp {
-    f32 distance;
-    PointLight light;
-  };
-  std::vector<Lamp> lamps;
-  vec3 eye = vec3(spriteCamera[3]);
-  for (auto [e, t, l] : scene.reg.view<Transform, Light>().each()) {
-    if (l.point) {
-      vec3 p = vec3(t.world[3]);
-      lamps.push_back({glm::distance(p, eye), {p, std::max(l.range, 0.01f), toLinear(l.color) * l.intensity}});
-    } else if (!haveSun) {
-      vec3 dir, color;
-      findSun(scene, dir, color); // the first non-point light, i.e. this one
-      frame.sunDirection = dir;
-      frame.sunColor = color;
-      haveSun = true;
-    }
-  }
-  std::sort(lamps.begin(), lamps.end(), [](const Lamp& a, const Lamp& b) { return a.distance < b.distance; });
-  int lampCount = (int)std::min<size_t>(lamps.size(), 8);
-  for (int i = 0; i < lampCount; i++) frame.pointLights[i] = lamps[i].light;
-  frame.pointLightCount = (u32)lampCount;
+  SceneLights lights = gatherLights(scene, vec3(spriteCamera[3]));
+  frame.sunDirection = lights.sunDirection;
+  frame.sunColor = lights.sunColor;
+  for (u32 i = 0; i < lights.pointCount; i++) frame.pointLights[i] = lights.points[i];
+  frame.pointLightCount = lights.pointCount;
   frame.ambient = toLinear(scene.settings.ambient);
   frame.shadowTexelSize = fitShadowFrustum(scene, assets, frame.sunDirection, frame.lightViewProj);
   frame.toonBands = (u32)std::max(scene.settings.toonBands, 0);

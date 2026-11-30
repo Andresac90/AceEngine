@@ -407,19 +407,41 @@ void PathTracer::rebuild(Scene& scene, Assets& assets, vec3 cameraRight, vec3 ca
   }
 }
 
+// One path-traced frame into `target`, in five steps:
+//   1. the sprite camera   2. the BVH (rebuilt only when the scene changed)
+//   3. the frame's constants   4. the history (what last frame's light is worth)
+//   5. the GPU passes: trace, keep normal/depth, denoise, compose.
 void PathTracer::render(CommandList& cmd, Scene& scene, Assets& assets, const mat4& view, const mat4& proj, const Target& target) {
-  // Anything that changes the geometry or its materials forces a BVH rebuild.
-  vec3 cameraRight = vec3(target.spriteCamera[0]);
-  vec3 cameraPosition = vec3(target.spriteCamera[3]);
+  vec3 cameraRight, cameraPosition;
+  spriteCamera(scene, target, cameraRight, cameraPosition);
+  updateBvh(scene, assets, cameraRight, cameraPosition);
+  const Texture* palette = assets.texture(scene.settings.palette); // white 1x1 when unset
+  bindScene(palette);
+  TraceData d = frameData(scene, view, proj, target, cameraPosition);
+  bool denoise = scene.settings.denoise;
+  u32 parity = 0;
+  if (!advanceHistory(d, view, proj, target, palette->handle, denoise, parity)) return; // settled: keep the image
+  recordPasses(cmd, d, target, buffers(target, denoise, palette->handle), parity, denoise);
+}
+
+// Where billboard sprites turn to. Probe captures skip sprites for primary
+// rays (they are drawn directly), so there sprite cards only cast shadows:
+// face them towards the sun. Then turning the camera does not change the
+// scene, rebuild the BVH and reset every probe face's average.
+void PathTracer::spriteCamera(Scene& scene, const Target& target, vec3& cameraRight, vec3& cameraPosition) {
+  cameraRight = vec3(target.spriteCamera[0]);
+  cameraPosition = vec3(target.spriteCamera[3]);
   if (target.skipSprites) {
-    // Primary rays ignore sprites here (they are drawn directly), so sprite cards
-    // only cast shadows: face them towards the sun. Then turning the camera does
-    // not change the scene, rebuild the BVH and reset every probe face's average.
     vec3 sun, sunColor;
     findSun(scene, sun, sunColor);
     cameraRight = fabsf(sun.y) < 0.999f ? glm::cross(vec3(0, 1, 0), sun) : vec3(1, 0, 0);
     cameraPosition = sun * 10000.0f;
   }
+}
+
+// Rebuilds the triangles and the BVH when anything that changes the geometry
+// or its materials changed (hashed, so a still scene costs only the hash).
+void PathTracer::updateBvh(Scene& scene, Assets& assets, vec3 cameraRight, vec3 cameraPosition) {
   u64 sh = 14695981039346656037ull;
   for (auto [e, t, m] : scene.reg.view<Transform, MeshRenderer>().each()) {
     sh = hashBytes(sh, &t.world, sizeof(mat4));
@@ -453,7 +475,10 @@ void PathTracer::render(CommandList& cmd, Scene& scene, Assets& assets, const ma
       h.clamp = true;
     }
   }
-  const Texture* palette = assets.texture(scene.settings.palette); // white 1x1 when unset
+}
+
+// The bind group of the scene buffers (BVH, triangles, lights, atlas, palette).
+void PathTracer::bindScene(const Texture* palette) {
   if (!group_ || palette->handle.id != paletteId_) {
     Device& dev = r_.device();
     if (group_) dev.destroy(group_);
@@ -469,34 +494,18 @@ void PathTracer::render(CommandList& cmd, Scene& scene, Assets& assets, const ma
     group_ = dev.createBindGroup(g);
     paletteId_ = palette->handle.id;
   }
+}
 
+// Everything the trace shader needs this frame, except the history fields.
+TraceData PathTracer::frameData(Scene& scene, const mat4& view, const mat4& proj, const Target& target, vec3 cameraPosition) {
   TraceData d{};
   d.invViewProj = glm::inverse(proj * view);
   d.view = view;
-  d.sunDirection = glm::normalize(vec3(0.4f, 1.0f, 0.3f));
-  d.sunColor = vec3(0.0f);
-  // The sun is the first non-point light; point lights: the 8 nearest the camera.
-  bool haveSun = false;
-  std::vector<std::pair<f32, int>> lamps;
-  std::vector<Entity> lampEntities;
-  for (auto [e, t, l] : scene.reg.view<Transform, Light>().each()) {
-    if (l.point) {
-      lamps.push_back({glm::distance(vec3(t.world[3]), cameraPosition), (int)lampEntities.size()});
-      lampEntities.push_back(e);
-    } else if (!haveSun) {
-      d.sunDirection = glm::normalize(vec3(t.world[2]));
-      d.sunColor = toLinear(l.color) * l.intensity;
-      haveSun = true;
-    }
-  }
-  std::sort(lamps.begin(), lamps.end());
-  int lampCount = (int)std::min<size_t>(lamps.size(), 8);
-  for (int i = 0; i < lampCount; i++) {
-    Entity e = lampEntities[lamps[i].second];
-    const Light& l = scene.reg.get<Light>(e);
-    d.pointLights[i] = {vec3(scene.reg.get<Transform>(e).world[3]), std::max(l.range, 0.01f), toLinear(l.color) * l.intensity};
-  }
-  d.pointLightCount = (u32)lampCount;
+  SceneLights lights = gatherLights(scene, cameraPosition);
+  d.sunDirection = lights.sunDirection;
+  d.sunColor = lights.sunColor;
+  for (u32 i = 0; i < lights.pointCount; i++) d.pointLights[i] = lights.points[i];
+  d.pointLightCount = lights.pointCount;
   CrowdRenderer& crowd = r_.crowd();
   if (crowd.active()) {
     d.historyStill = kCrowdStillHistory;
@@ -522,15 +531,22 @@ void PathTracer::render(CommandList& cmd, Scene& scene, Assets& assets, const ma
   d.rampShadingOn = ramps;
   d.rampShadowSteps = (u32)glm::clamp(scene.settings.rampShadowSteps, 0, 15);
   d.fullyLitLuminance = fullyLit;
+  return d;
+}
 
+// Decides how much of last frame's light this frame may reuse and fills the
+// history fields of `d`. Returns false when the target has settled (nothing
+// changed for settleFrames frames): then there is nothing to trace.
+bool PathTracer::advanceHistory(TraceData& d, const mat4& view, const mat4& proj, const Target& target, TextureHandle palette, bool denoise,
+                                u32& parity) {
+  CrowdRenderer& crowd = r_.crowd();
   // Anything else that changes the image restarts the history. The camera is
   // left out: a moved camera reprojects last frame's light instead.
   TraceData keyData = d;
   keyData.invViewProj = mat4(0.0f);
   keyData.view = mat4(0.0f);
   u64 vh = hashBytes(14695981039346656037ull, &keyData, sizeof(keyData));
-  bool denoise = scene.settings.denoise;
-  u32 key[5] = {target.color.id, target.normalDepth.id, target.capture ? 1u : 0u, palette->handle.id, denoise ? 1u : 0u};
+  u32 key[5] = {target.color.id, target.normalDepth.id, target.capture ? 1u : 0u, palette.id, denoise ? 1u : 0u};
   vh = hashBytes(vh, key, sizeof(key));
   vh = hashBytes(vh, &target.viewport, sizeof(vec4));
   u64 crowdVersion = crowd.active() ? crowd.version() : 0; // the people's poses are not hashed: they move every frame by design
@@ -549,7 +565,7 @@ void PathTracer::render(CommandList& cmd, Scene& scene, Assets& assets, const ma
   mat4 viewProj = proj * view;
   bool still = continuous && viewProj == h.prevViewProj;
   h.stillFrames = still ? h.stillFrames : 0;
-  if (target.settleFrames > 0 && h.stillFrames >= target.settleFrames && !crowd.active()) return;
+  if (target.settleFrames > 0 && h.stillFrames >= target.settleFrames && !crowd.active()) return false;
   if (h.stillFrames < kMaxAccumulatedFrames) h.stillFrames++;
   d.frameIndex = h.frame;
   if (h.frame < kMaxAccumulatedFrames) h.frame++;
@@ -561,12 +577,16 @@ void PathTracer::render(CommandList& cmd, Scene& scene, Assets& assets, const ma
   d.cutHistoryTo = h.clamp ? (f32)kMovingHistoryFrames : 0.0f;
   d.maxHistoryFrames = (f32)(kMaxAccumulatedFrames - 1);
   h.clamp = false;
-  u32 parity = h.parity;
+  parity = h.parity;
   h.parity ^= 1u;
   h.prevViewProj = viewProj;
   h.prevView = view;
+  return true;
+}
+
+// Records the GPU passes of one frame (see the header comment of render()).
+void PathTracer::recordPasses(CommandList& cmd, const TraceData& d, const Target& target, Buffers& buf, u32 parity, bool denoise) {
   u32 offset = r_.pushUniform(&d, sizeof(d));
-  Buffers& buf = buffers(target, denoise, palette->handle);
   const vec4& v = target.viewport;
   auto region = [&] {
     cmd.setViewport(v.x, v.y, v.z, v.w);
@@ -588,7 +608,7 @@ void PathTracer::render(CommandList& cmd, Scene& scene, Assets& assets, const ma
   region();
   cmd.setPipeline(pipelines_[target.capture ? 1 : 0]);
   cmd.setBindGroup(0, group_, {&offset, 1});
-  crowd.bindTrace(cmd);
+  r_.crowd().bindTrace(cmd);
   cmd.setBindGroup(2, buf.reproject[parity]);
   cmd.draw(3);
   cmd.endRenderPass();

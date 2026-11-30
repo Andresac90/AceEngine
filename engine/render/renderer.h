@@ -49,6 +49,17 @@ using gpu::PointLight;
 // The sun: the first Light without `point`. Returns false (and a default
 // direction, no light) if the scene has none.
 bool findSun(Scene& scene, vec3& towardsSun, vec3& color);
+
+// The lights every renderer uses: the sun, and the point lights nearest to
+// `eye` (at most kMaxPointLights, nearest first; ties keep scene order).
+constexpr u32 kMaxPointLights = 8; // the size of FrameData/TraceData::pointLights
+struct SceneLights {
+  vec3 sunDirection; // towards the sun
+  vec3 sunColor;     // linear rgb x intensity; 0 when there is no sun
+  PointLight points[kMaxPointLights];
+  u32 pointCount = 0;
+};
+SceneLights gatherLights(Scene& scene, vec3 eye);
 Atmosphere makeAtmosphere(Scene& scene, f64 seconds);
 
 // One raster pass target: where and from where to draw the scene.

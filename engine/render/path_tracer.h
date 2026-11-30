@@ -38,6 +38,15 @@ public:
   }
 
 private:
+  struct Buffers;
+  // The steps of render(), in order.
+  void spriteCamera(Scene& scene, const Target& target, vec3& cameraRight, vec3& cameraPosition);
+  void updateBvh(Scene& scene, Assets& assets, vec3 cameraRight, vec3 cameraPosition);
+  void bindScene(const Texture* palette);
+  gpu::TraceData frameData(Scene& scene, const mat4& view, const mat4& proj, const Target& target, vec3 cameraPosition);
+  bool advanceHistory(gpu::TraceData& d, const mat4& view, const mat4& proj, const Target& target, rhi::TextureHandle palette, bool denoise,
+                      u32& parity);
+  void recordPasses(rhi::CommandList& cmd, const gpu::TraceData& d, const Target& target, Buffers& buf, u32 parity, bool denoise);
   void rebuild(Scene& scene, Assets& assets, vec3 cameraRight, vec3 cameraPosition);
   Renderer& r_;
   rhi::BindGroupLayoutHandle layout_;
