@@ -14,6 +14,9 @@ float bayer4(int2 p) {
 // moves the step edges per pixel: ordered dithering between bands. bands = 0
 // keeps the smooth value. Example: bands 3, v 0.5, jitter 0 -> 2/3.
 float banded(float v, float bands, float jitter) {
+  // No light stays no light: otherwise a positive jitter lifts unlit pixels
+  // (in shadow, facing away, out of range) into the first band in a checkerboard.
+  if (v <= 0.0) return 0.0;
   return bands > 0.5 ? clamp(ceil(v * bands - 0.001 + jitter), 0.0, bands) / bands : v;
 }
 

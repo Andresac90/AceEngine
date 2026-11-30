@@ -188,6 +188,11 @@ scene's Render Settings each frame, so modes can be switched live in the editor.
   centre of the texture texel under the pixel, by solving the screen-space UV
   derivatives, so light and shadow edges follow the texture's pixel grid.
 - **Toon bands** with 4x4 Bayer dithering between bands (`toonBands`, `dither`).
+  No light stays no light: `banded(0)` is 0 whatever the dither. Fixed
+  2026-11-30: a positive dither lifted unlit pixels (in shadow, facing away
+  from a light, out of its range) into the first band, so every shadow and
+  every surface facing away from a light was half lit in a checkerboard. With
+  the arena's eight floods banded separately it covered the crowd and boards.
 - **Palette-ramp shading** (`rampShading`): the palette image's rows are
   hand-picked color ramps. The albedo picks its nearest palette entry (compared
   in sRGB, perceptually weighted); the light amount then steps along that
