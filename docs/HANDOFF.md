@@ -306,7 +306,7 @@ Backend status at a glance (2026-11-21):
   `popen` and is disabled on Windows.
 - Android build and packaging (the NDK and a JDK are not installed here).
 - Rigid-body physics, skeletal animation, tilemaps, particles, spot lights,
-  raster shadows for point lights, OGG/MP3 audio, UI images/panels.
+  raster shadows for point lights without ray-tracing hardware, OGG/MP3 audio, UI images/panels.
 
 ## 3. Architecture
 
@@ -560,7 +560,7 @@ otherwise; ask the owner before installing anything.
    owner's verdict on `village.scene.json` against their references;
    water and foliage (wind-swayed sprite cards); colored light in ramp mode
    (path-traced ramp shading uses light *amount*, so the lantern's warm tint
-   is lost); raster shadows for point lights; a
+   is lost); raster point-light shadows on GPUs without ray tracing; a
    day/night setting that animates sun, ambient and sky together.
 3. **Path tracer**: done: emissive sampling (power-weighted), denoiser
    (spatial, per-pixel tolerance), temporal reprojection, reflections,

@@ -29,10 +29,6 @@
 [[vk::binding(4, 1)]] StructuredBuffer<CrowdTriangle> crowdTris : register(t4, space1);
 static const uint kNoMember = 0xFFFFFFFFu;
 
-// Last frame's output of this target (temporal reprojection).
-[[vk::binding(0, 2)]] Texture2D prevLight : register(t0, space2);        // rgb: averaged light, a: frames averaged
-[[vk::binding(1, 2)]] Texture2D prevNormalDepth : register(t1, space2);
-[[vk::binding(2, 2)]] Texture2D prevGlow : register(t2, space2);        // rgb: emission + averaged reflection
 // What a ray looks for: pass these to trace(), combined with |.
 static const uint kRayClosestHit = 0;   // the nearest surface (camera rays, bounces, reflections)
 static const uint kRayAnyHit = 1;       // stop at the first surface found (shadow rays)
@@ -43,9 +39,10 @@ static const uint kRaySkipSprites = 2;  // pass through sprite cards (probe capt
 // scenes games trace for indirect light. Camera rays, reflections and the
 // first hit's shadow rays stay exact: their result is seen directly.
 static const uint kRayCrowdProxies = 4;
-// Report (Hit.crossedCrowd) when the ray passes a person's box in front of what
-// it hit: that pixel may change next frame, so it keeps a short history.
-static const uint kRayTrackCrowd = 8;
+// Report (Hit.crossedMoving) when the ray passes something that moves in front
+// of what it hit (a crowd person's box, or a box around a moving mesh or a
+// changing sprite): that pixel may change next frame, so it keeps a short history.
+static const uint kRayTrackMoving = 8;
 static const uint kProxyTri = 0xFFFFFFFEu; // Hit.tri of a proxy hit
 
 // Light and surface are kept apart so the light can be denoised without
@@ -109,7 +106,7 @@ struct Hit {
   float u, v;
   uint member; // crowd person hit, or kNoMember
   uint bone;
-  bool crossedCrowd; // kRayTrackCrowd: a person's box lies in front of the hit
+  bool crossedMoving; // kRayTrackMoving: something that moves lies in front of the hit
 };
 
 // boxEntry's answer when the ray misses the box (any real distance is smaller).
@@ -123,6 +120,14 @@ float boxEntry(float3 origin, float3 invDir, float3 bmin, float3 bmax, float tMa
   float tNear = max(max(lo.x, lo.y), max(lo.z, 0.0));
   float tFar = min(min(hi.x, hi.y), min(hi.z, tMax));
   return tNear <= tFar ? tNear : kMissed;
+}
+
+// Whether the ray enters one of the boxes around what moved since the last
+// frame (TraceData.moving*, filled by PathTracer::updateScene) before tMax.
+bool passesMovingBox(float3 origin, float3 invDir, float tMax) {
+  for (uint k = 0; k < data.movingBoxCount; k++)
+    if (boxEntry(origin, invDir, data.movingMin[k].xyz, data.movingMax[k].xyz, tMax) < kMissed) return true;
+  return false;
 }
 
 // Moller-Trumbore ray/triangle test. The triangle is corner v0 plus edges e1
@@ -275,7 +280,7 @@ bool traceCrowd(float3 origin, float3 dir, uint rayFlags, inout Hit hit) {
         if (ta < kMissed && sp < 31) { stack[sp] = na; stackT[sp++] = ta; }
         continue;
       }
-      if ((rayFlags & kRayTrackCrowd) != 0) hit.crossedCrowd = true; // this person's box lies in front of the closest hit so far
+      if ((rayFlags & kRayTrackMoving) != 0) hit.crossedMoving = true; // this person's box lies in front of the closest hit so far
       for (uint i = first; i < first + count; i++) {
         if (traceMember(i, origin, dir, rayFlags, hit)) {
           found = true;
@@ -296,7 +301,7 @@ bool trace(float3 origin, float3 dir, float tMax, uint rayFlags, out Hit hit) {
   hit.v = 0;
   hit.member = kNoMember;
   hit.bone = 0;
-  hit.crossedCrowd = false;
+  hit.crossedMoving = false;
   bool found = false;
   float3 invDir = 1.0 / dir;
   // Front to back: the nearer child first, so closest hits shrink hit.t early
@@ -348,6 +353,7 @@ bool trace(float3 origin, float3 dir, float tMax, uint rayFlags, out Hit hit) {
     }
   }
   if (traceCrowd(origin, dir, rayFlags, hit)) found = true;
+  if ((rayFlags & kRayTrackMoving) != 0 && passesMovingBox(origin, invDir, hit.t)) hit.crossedMoving = true;
   return found;
 }
 
@@ -355,10 +361,10 @@ bool trace(float3 origin, float3 dir, float tMax, uint rayFlags, out Hit hit) {
 // Hardware ray tracing (compiled as pathtrace_hw): the GPU's ray-tracing units
 // find what a ray hits, and the shading above and below is the same as the
 // software walk's. The top level (PathTracer::buildAccelerationStructures)
-// holds up to four instances, each with InstanceID() = the index of its first
+// holds up to five instances, each with InstanceID() = the index of its first
 // item, so an item is InstanceID() + PrimitiveIndex():
-//  - the scene's opaque triangles, and its sprite cards, whose transparent
-//    texels the shader rejects (indices into triangles[]);
+//  - the scene's still meshes, moving meshes and sprite cards, whose
+//    transparent texels the shader rejects (indices into triangles[]);
 //  - the seated people's and the moving actors' boxes, one per person
 //    (indices into crowdMembers[]). The hardware only finds the boxes a ray
 //    passes; inside one, traceMember runs the same per-bone test as the
@@ -373,7 +379,7 @@ bool trace(float3 origin, float3 dir, float tMax, uint rayFlags, out Hit hit) {
   hit.v = 0;
   hit.member = kNoMember;
   hit.bone = 0;
-  hit.crossedCrowd = false;
+  hit.crossedMoving = false;
   RayDesc ray;
   ray.Origin = origin;
   ray.Direction = dir;
@@ -395,11 +401,11 @@ bool trace(float3 origin, float3 dir, float tMax, uint rayFlags, out Hit hit) {
     }
     // A crowd person's box.
     uint mi = q.CandidateInstanceID() + q.CandidatePrimitiveIndex();
-    if ((rayFlags & kRayTrackCrowd) != 0) {
+    if ((rayFlags & kRayTrackMoving) != 0) {
       uint b = mi * 6u;
       float3 lo = float3(crowdBoxes[b], crowdBoxes[b + 1u], crowdBoxes[b + 2u]);
       float3 hi = float3(crowdBoxes[b + 3u], crowdBoxes[b + 4u], crowdBoxes[b + 5u]);
-      if (boxEntry(origin, invDir, lo, hi, closest) < kMissed) hit.crossedCrowd = true; // this person's box lies in front of the closest hit so far
+      if (boxEntry(origin, invDir, lo, hi, closest) < kMissed) hit.crossedMoving = true; // this person's box lies in front of the closest hit so far
     }
     Hit h = person;
     h.t = closest;
@@ -408,21 +414,22 @@ bool trace(float3 origin, float3 dir, float tMax, uint rayFlags, out Hit hit) {
       q.CommitProceduralPrimitiveHit(h.t);
     }
   }
+  bool found = true;
   if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
     hit.t = q.CommittedRayT();
     hit.tri = q.CommittedInstanceID() + q.CommittedPrimitiveIndex();
     float2 uv = q.CommittedTriangleBarycentrics();
     hit.u = uv.x;
     hit.v = uv.y;
-    return true;
-  }
-  if (q.CommittedStatus() == COMMITTED_PROCEDURAL_PRIMITIVE_HIT) {
-    bool crossed = hit.crossedCrowd;
+  } else if (q.CommittedStatus() == COMMITTED_PROCEDURAL_PRIMITIVE_HIT) {
+    bool crossed = hit.crossedMoving;
     hit = person;
-    hit.crossedCrowd = crossed;
-    return true;
+    hit.crossedMoving = crossed;
+  } else {
+    found = false;
   }
-  return false;
+  if ((rayFlags & kRayTrackMoving) != 0 && passesMovingBox(origin, invDir, hit.t)) hit.crossedMoving = true;
+  return found;
 }
 #endif
 
@@ -597,24 +604,41 @@ uint pickLight(float r, uint count) {
   return lo;
 }
 
+// Point light k as seen from a surface point: the light it would add there
+// before shadowing and banding (distance falloff x facing; 0 out of range or
+// behind the surface), and the shadow ray that decides whether it does.
+// Shared by the path tracer and the raster light mask (pt_lightmask_hw.hlsl).
+float lampAmount(float3 pos, float3 n, bool sprite, uint k, out float3 rayOrigin, out float3 rayDir, out float rayLength) {
+  float3 toLamp = data.pointLights[k].position - pos;
+  float dist = length(toLamp);
+  float fade = saturate(1.0 - dist / data.pointLights[k].range);
+  toLamp /= max(dist, 1e-4);
+  float facing = sprite ? 0.8 : dot(n, toLamp);
+  // Sprite cards are lit as a whole: their ray starts in front of the card.
+  rayOrigin = pos + (sprite ? toLamp * 0.75 : n * 1e-3);
+  rayDir = toLamp;
+  rayLength = max(dist - (sprite ? 0.76 : 2e-3), 1e-3);
+  return fade > 0.0 && facing > 0.0 ? facing * fade * fade : 0.0;
+}
+
 // Light arriving at a surface point straight from the sun, the point lights
 // and one emissive triangle (next-event estimation), all shadowed. `bandIt`
 // marks the camera's first hit: toon bands as in the raster path, shadows
 // with people's exact shapes (they are seen directly), and shadow rays that
-// report passing a person's box (`crowdInShadow`), since a moving person's
+// report passing a person's box (`movingInShadow`), since a moving person's
 // shadow there changes from frame to frame; and every point light tested. At
 // later vertices the light is only bounced on, so people cast the shadows of
 // their boxes (proxies) and one point light is sampled.
-float3 directLight(float3 pos, float3 n, bool sprite, bool bandIt, inout uint rng, inout bool crowdInShadow) {
+float3 directLight(float3 pos, float3 n, bool sprite, bool bandIt, inout uint rng, inout bool movingInShadow) {
   float3 radiance = 0;
-  uint shadowFlags = kRayAnyHit | (bandIt ? kRayTrackCrowd : kRayCrowdProxies);
+  uint shadowFlags = kRayAnyHit | (bandIt ? kRayTrackMoving : kRayCrowdProxies);
   float bands = float(data.toonBands);
   float3 offset = (sprite ? data.sunDirection * 0.75 : n * 1e-3);
   float ndl = sprite ? 0.8 : dot(n, data.sunDirection);
   if (ndl > 0.0) {
     Hit sh;
     bool blocked = trace(pos + offset, data.sunDirection, 1e30, shadowFlags, sh);
-    crowdInShadow = crowdInShadow || sh.crossedCrowd;
+    movingInShadow = movingInShadow || sh.crossedMoving;
     if (!blocked) {
       float direct = ndl;
       if (bandIt && !sprite) direct = banded(ndl, bands, 0.0);
@@ -651,18 +675,14 @@ float3 directLight(float3 pos, float3 n, bool sprite, bool bandIt, inout uint rn
     lampWeight = sum / weights[pick];
   }
   for (int k = firstLamp; k < lastLamp; k++) {
-    float3 toLamp = data.pointLights[k].position - pos;
-    float dist = length(toLamp);
-    float fade = saturate(1.0 - dist / data.pointLights[k].range);
-    if (fade <= 0.0) continue;
-    toLamp /= max(dist, 1e-4);
-    float facing = sprite ? 0.8 : dot(n, toLamp);
-    if (facing <= 0.0) continue;
+    float3 rayOrigin, rayDir;
+    float rayLength;
+    float amount = lampAmount(pos, n, sprite, uint(k), rayOrigin, rayDir, rayLength);
+    if (amount <= 0.0) continue;
     Hit lh;
-    bool blocked = trace(pos + (sprite ? toLamp * 0.75 : n * 1e-3), toLamp, max(dist - (sprite ? 0.76 : 2e-3), 1e-3), shadowFlags, lh);
-    crowdInShadow = crowdInShadow || lh.crossedCrowd;
+    bool blocked = trace(rayOrigin, rayDir, rayLength, shadowFlags, lh);
+    movingInShadow = movingInShadow || lh.crossedMoving;
     if (blocked) continue;
-    float amount = facing * fade * fade;
     if (bandIt && !sprite) amount = banded(amount, bands, 0.0);
     radiance += data.pointLights[k].color * amount * kInvPi * lampWeight;
   }
@@ -682,7 +702,7 @@ float3 directLight(float3 pos, float3 n, bool sprite, bool bandIt, inout uint rn
     if (cosSurface > 0.0 && cosLight > 0.0) {
       Hit lh;
       bool blocked = trace(pos + (sprite ? toLight * 0.75 : n * 1e-3), toLight, dist - (sprite ? 0.76 : 2e-3), shadowFlags, lh);
-      crowdInShadow = crowdInShadow || lh.crossedCrowd;
+      movingInShadow = movingInShadow || lh.crossedMoving;
       if (!blocked) {
         float3 glow = lt.emissive * texelColor(lt, texelAt(lt, lp, 1.0 - su, bv)).rgb;
         radiance += glow * (cosSurface * cosLight / dist2 * light.area / light.probability * kInvPi);
@@ -696,14 +716,14 @@ float3 directLight(float3 pos, float3 n, bool sprite, bool bandIt, inout uint rn
 // vertex plus a cosine-weighted continuation, `bounces` vertices long. Its
 // albedo is applied (pass white to get the light arriving). `primary`: the
 // first vertex is the camera's hit (banded, and tracks moving people's shadows).
-float3 pathRadiance(Surface surf, int bounces, bool primary, inout uint rng, inout bool crowdInShadow) {
+float3 pathRadiance(Surface surf, int bounces, bool primary, inout uint rng, inout bool movingInShadow) {
   float3 throughput = 1, radiance = 0;
   for (int b = 0; b < bounces; b++) {
     // Emission seen directly is added by the caller; light reaching other
     // surfaces comes from sampling the emissive triangles. Counting it on
     // bounce hits as well would double it (and brings back sparkles).
     throughput *= surf.albedo;
-    radiance += throughput * directLight(surf.pos, surf.n, surf.sprite, primary && b == 0, rng, crowdInShadow);
+    radiance += throughput * directLight(surf.pos, surf.n, surf.sprite, primary && b == 0, rng, movingInShadow);
     float3 offset = (surf.sprite ? data.sunDirection * 0.75 : surf.n * 1e-3);
     float3 next = cosineSample(surf.sprite ? data.sunDirection : surf.n, rng);
     Hit h;
@@ -716,6 +736,14 @@ float3 pathRadiance(Surface surf, int bounces, bool primary, inout uint rng, ino
   }
   return min(radiance, 16.0); // firefly clamp: slightly biased, removes single-pixel sparkles
 }
+
+// Everything above is the tracer itself; pt_lightmask_hw.hlsl reuses it
+// (ACE_TRACE_LIBRARY) with its own fsMain.
+#ifndef ACE_TRACE_LIBRARY
+// Last frame's output of this target (temporal reprojection).
+[[vk::binding(0, 2)]] Texture2D prevLight : register(t0, space2);        // rgb: averaged light, a: frames averaged
+[[vk::binding(1, 2)]] Texture2D prevNormalDepth : register(t1, space2);
+[[vk::binding(2, 2)]] Texture2D prevGlow : register(t2, space2);        // rgb: emission + averaged reflection
 
 FsOut fsMain(FullscreenVertex i) {
   float2 ndc = float2(i.uv.x * 2.0 - 1.0, 1.0 - i.uv.y * 2.0);
@@ -732,12 +760,12 @@ FsOut fsMain(FullscreenVertex i) {
   o.emission = float4(0, 0, 0, 0);
 
   Hit primary;
-  uint primaryFlags = kRayClosestHit | kRayTrackCrowd | (data.primaryRaysSkipSprites != 0 ? kRaySkipSprites : 0u);
+  uint primaryFlags = kRayClosestHit | kRayTrackMoving | (data.primaryRaysSkipSprites != 0 ? kRaySkipSprites : 0u);
   bool hitSomething = trace(origin, dir, 1e30, primaryFlags, primary);
   if (!hitSomething) return o; // sky: filled in by the present pass
-  bool crowdInFront = primary.crossedCrowd;   // a moving person may cover this pixel next frame
-  bool crowdInReflection = false;              // set below if a moving person shows in the reflection
-  bool crowdInShadow = false;                  // set below if a moving person may shadow this point
+  bool movingInFront = primary.crossedMoving;   // something that moves may cover this pixel next frame
+  bool movingInReflection = false;              // set below if something that moves shows in the reflection
+  bool movingInShadow = false;                  // set below if something that moves may shadow this point
   Surface ps = describe(primary, origin, dir, true);
   // Depth of the real hit, not of the texel centre: world-pixel splats are placed from it.
   o.normalDepth = float4(ps.n, -mul(data.view, float4(origin + dir * primary.t, 1.0)).z);
@@ -757,7 +785,7 @@ FsOut fsMain(FullscreenVertex i) {
     // pixel grid must stay hard.
     Surface surf = ps;
     surf.albedo = float3(1, 1, 1); // the light arriving: compose applies the surface color after denoising
-    total += pathRadiance(surf, bounces, true, rng, crowdInShadow);
+    total += pathRadiance(surf, bounces, true, rng, movingInShadow);
   }
   float3 diffuse = total / float(spp);
   o.color.rgb = diffuse;
@@ -776,8 +804,8 @@ FsOut fsMain(FullscreenVertex i) {
     if (dot(rr, ps.n) <= 0.0) rr = r;
     Hit rh;
     float3 reflected;
-    bool reflectedHit = trace(ps.pos + ps.n * 1e-3, rr, 1e30, kRayClosestHit | kRayTrackCrowd, rh); // a reflected person moves too
-    crowdInReflection = rh.crossedCrowd && !crowdInFront;
+    bool reflectedHit = trace(ps.pos + ps.n * 1e-3, rr, 1e30, kRayClosestHit | kRayTrackMoving, rh); // what moves moves in the mirror too
+    movingInReflection = rh.crossedMoving && !movingInFront;
     if (reflectedHit) {
       // The reflected surface is lit by the full path (direct and bounce light),
       // so it looks as bright in the ice as it does seen directly.
@@ -818,14 +846,13 @@ FsOut fsMain(FullscreenVertex i) {
       }
     }
   }
-  // How many frames to keep: the scene just changed (cut once), a crowd moves
-  // (still pixels: bounce light from people changes), a moving person may
-  // cover this pixel, shows in its reflection or may shadow it (short, so
-  // people and their shadows do not smear). The rest of the image still converges.
-  if (data.cutHistoryTo > 0.0) n = min(n, data.cutHistoryTo);
+  // How many frames to keep: while anything moves, still pixels too (bounce
+  // light from what moves changes); less where something that moves may cover
+  // this pixel, shows in its reflection or may shadow it (short, so it and its
+  // shadow do not smear). The rest of the image still converges.
   if (data.historyStill > 0.0) n = min(n, data.historyStill);
-  if (crowdInReflection || crowdInShadow) n = min(n, data.historyReflected);
-  if (crowdInFront) n = min(n, data.historyMoving);
+  if (movingInReflection || movingInShadow) n = min(n, data.historyReflected);
+  if (movingInFront) n = min(n, data.historyMoving);
   n = min(n, data.maxHistoryFrames);
   o.color.rgb = lerp(history, o.color.rgb, 1.0 / (n + 1.0));
   o.color.a = n + 1.0;
@@ -834,3 +861,4 @@ FsOut fsMain(FullscreenVertex i) {
   if (ps.reflectivity > 0.0 && !ps.sprite) o.emission.rgb = lerp(glowHistory, ps.emission + reflection, 1.0 / (n + 1.0));
   return o;
 }
+#endif // ACE_TRACE_LIBRARY

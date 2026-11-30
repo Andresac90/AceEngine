@@ -8,6 +8,7 @@
 // pixels stay attached to the body while it bends.
 #include "common.hlsli"
 #include "crowd.hlsli"
+#include "light_mask.hlsli"
 
 
 [[vk::binding(0, 0)]] ConstantBuffer<FrameData> frame : register(b0, space0);
@@ -84,7 +85,9 @@ FsOut fsMain(VsOut i) {
   float bands = float(frame.toonBands);
   float jitter = (bayer4(texel + int2(int(i.scaleSeed.y) & 3, 0)) - 0.5) * frame.ditherAmount;
   float3 radiance = frame.sunColor * banded(saturate(dot(n, frame.sunDirection)), bands, jitter);
+  uint blocked = blockedLamps(i.position, frame.lightMaskOn); // lights the light mask marks as blocked cast their shadow here
   for (uint k = 0; k < frame.pointLightCount; k++) {
+    if (((blocked >> k) & 1u) != 0) continue;
     float3 toLamp = frame.pointLights[k].position - shadePos;
     float dist = length(toLamp);
     float fade = saturate(1.0 - dist / frame.pointLights[k].range);

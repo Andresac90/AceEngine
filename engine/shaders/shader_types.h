@@ -76,7 +76,8 @@ struct FrameData {
   uint rampShadowSteps;  // ramp colors between full light and full shadow
   float4x4 lightViewProj; // world -> shadow-map clip space
   uint pointLightCount;   // valid entries in pointLights (at most 8)
-  uint padding3, padding4, padding5;
+  uint lightMaskOn;       // 1 = lightMask holds which point lights each pixel cannot see (raster with ray-tracing hardware)
+  uint padding4, padding5;
   PointLight pointLights[8];
 };
 
@@ -211,10 +212,14 @@ struct TraceData {
   float2 viewportOrigin;       // this target's region, in pixels
   float2 viewportSize;
   uint reuseHistory;           // 1 = last frame's light is this target's to reuse
-  float cutHistoryTo;          // > 0: every pixel keeps at most this many frames (the scene changed)
+  uint movingBoxCount;         // valid entries in movingMin / movingMax
   float maxHistoryFrames;
   float padding3;
   Atmosphere atmosphere;       // the sky the present pass draws, so bounce light matches it
+  // Boxes around what moved since the last frame (meshes, changing sprites;
+  // the crowd tracks its people itself): rays passing them keep a short history.
+  float4 movingMin[4];         // xyz (w unused)
+  float4 movingMax[4];
 };
 
 // One edge-aware smoothing pass of the path-traced light (pt_denoise.hlsl).

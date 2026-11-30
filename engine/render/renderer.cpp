@@ -33,6 +33,7 @@ Renderer::Renderer(Device& device) : device_(device) {
   BindGroupLayoutDesc frameDesc = ubo;
   frameDesc.bindings[1] = BindingType::Texture; // shadow map
   frameDesc.bindings[2] = BindingType::Texture; // palette (ramp shading)
+  frameDesc.bindings[3] = BindingType::Texture; // light mask (point-light shadows)
   frameLayout_ = device_.createBindGroupLayout(frameDesc);
   u32 target = TextureUsage_RenderTarget | TextureUsage_Sampled;
   shadowMap_ = device_.createTexture({kShadowMapSize, kShadowMapSize, Format::R32F, target, "shadow map"});
@@ -270,6 +271,7 @@ BindGroupHandle Renderer::frameGroup(const Texture* palette) {
     d.entries[0].size = sizeof(FrameData);
     d.entries[1].texture = shadowMap_;
     d.entries[2].texture = palette->handle;
+    d.entries[3].texture = lightMask_;
     group = device_.createBindGroup(d);
   }
   return group;
@@ -296,6 +298,9 @@ void Renderer::ensureTargets(u32 w, u32 h) {
     device_.destroy(reflected_);
     device_.destroy(reflectionGroup_);
     device_.destroy(presentReflectedGroup_);
+    device_.destroy(lightMask_);
+    for (auto& [id, g] : frameGroups_) device_.destroy(g); // they bind the light mask
+    frameGroups_.clear();
   }
   lowWidth_ = w;
   lowHeight_ = h;
@@ -303,6 +308,7 @@ void Renderer::ensureTargets(u32 w, u32 h) {
   color_ = device_.createTexture({w, h, kColorFormat, rt, "scene color"});
   normalDepth_ = device_.createTexture({w, h, kColorFormat, rt, "scene normal+depth"});
   depth_ = device_.createTexture({w, h, Format::D32F, TextureUsage_RenderTarget, "scene depth"});
+  lightMask_ = device_.createTexture({w, h, Format::R8, rt, "point-light shadow mask"});
   BindGroupDesc d;
   d.layout = presentLayout_;
   d.entries[0].buffer = uniforms_;
@@ -383,6 +389,7 @@ void Renderer::drawRaster(CommandList& cmd, Scene& scene, Assets& assets, std::s
   for (const RasterView& v : views) {
     frame.view = v.view;
     frame.viewProj = v.proj * v.view;
+    frame.lightMaskOn = v.lightMask;
     frameOffsets.push_back(pushUniform(&frame, sizeof(frame)));
   }
   u32 frameOffset = frameOffsets[0]; // the shadow pass only reads the light's matrix
@@ -641,6 +648,8 @@ void Renderer::render(CommandList& cmd, Scene& scene, Assets& assets, const Came
     pathTracer_->render(cmd, scene, assets, view, proj, t);
   } else {
     RasterView rv{view, proj, color_, normalDepth_, depth_, vec4(0, 0, (f32)lowWidth_, (f32)lowHeight_), true, false};
+    // Point-light shadows, where the GPU can trace them: the light mask first.
+    rv.lightMask = pathTracer_->renderLightMask(cmd, scene, assets, view, proj, lightMask_, vec2((f32)lowWidth_, (f32)lowHeight_));
     drawRaster(cmd, scene, assets, {&rv, 1}, glm::inverse(view));
     // Mirror surfaces (the path tracer traces its own reflections).
     for (auto [e, m] : scene.reg.view<MeshRenderer>().each()) {

@@ -27,12 +27,13 @@ endif()
 message(STATUS "slangc: ${SLANGC}")
 
 # ace_compile_shaders(<target> <out_dir> <shader.hlsl>...)
-# A file named <base>_hw.hlsl is the hardware ray-tracing variant of <base>.hlsl
-# (it includes it): it needs SPIR-V 1.4 with ray queries and shader model 6.5,
-# and is only loaded on devices that have them.
+# A file named *_hw.hlsl uses hardware ray tracing (it includes pathtrace.hlsl):
+# it needs SPIR-V 1.4 with ray queries and shader model 6.5, and is only
+# loaded on devices that have them.
 function(ace_compile_shaders target out_dir)
   set(outputs)
   file(GLOB _includes ${CMAKE_SOURCE_DIR}/engine/shaders/*.hlsli ${CMAKE_SOURCE_DIR}/engine/shaders/*.h)
+  set(_tracer ${CMAKE_SOURCE_DIR}/engine/shaders/pathtrace.hlsl)
   foreach(src ${ARGN})
     get_filename_component(name ${src} NAME_WE)
     set(spirv_profile -profile spirv_1_3)
@@ -41,8 +42,7 @@ function(ace_compile_shaders target out_dir)
     if(name MATCHES "_hw$")
       set(spirv_profile -profile spirv_1_4 -capability spvRayQueryKHR)
       set(dxil_profile sm_6_5)
-      string(REPLACE "_hw.hlsl" ".hlsl" base_src ${src})
-      list(APPEND depends ${base_src})
+      list(APPEND depends ${_tracer})
     endif()
     foreach(stage vs fs)
       if(stage STREQUAL vs)

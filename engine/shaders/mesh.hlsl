@@ -9,6 +9,7 @@
 //  - light is quantized into a few bands, with ordered dithering between bands
 //    that is anchored to the texture's texels.
 #include "common.hlsli"
+#include "light_mask.hlsli"
 
 [[vk::binding(0, 0)]] ConstantBuffer<FrameData> frame : register(b0, space0);
 [[vk::binding(1, 0)]] Texture2D shadowMap : register(t1, space0); // r: light-space depth of the nearest occluder
@@ -112,8 +113,11 @@ FsOut fsMain(VsOut i) {
 
   // Point lights: banded the same way, so pools of light have hard pixel-art steps.
   // Sprites take them at their feet, as a whole, like the sun.
+  // Lights the light mask marks as blocked cast their shadow here.
   float3 at = sprite ? draw.spriteLitFrom : shadePos;
+  uint blocked = blockedLamps(i.position, frame.lightMaskOn);
   for (uint k = 0; k < frame.pointLightCount; k++) {
+    if (((blocked >> k) & 1u) != 0) continue;
     float3 toLamp = frame.pointLights[k].position - at;
     float dist = length(toLamp);
     float fade = saturate(1.0 - dist / frame.pointLights[k].range);

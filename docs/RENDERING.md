@@ -225,8 +225,20 @@ scene's Render Settings each frame, so modes can be switched live in the editor.
   runs only when a mesh has reflectivity, so other scenes are unchanged and
   pay nothing; in the raster arena it costs about 0.05 ms (5.56 -> 5.61 ms,
   RTX 5070 Ti, D3D12). Roughness is ignored (mirror-sharp).
-- **Point lights**: up to 8 nearest the camera, banded like the sun, no raster
-  shadows.
+- **Point lights**: up to 8 nearest the camera, banded like the sun.
+  **Shadows** where the GPU has ray-tracing hardware (2026-11-30): just
+  before the scene pass, `pt_lightmask_hw.hlsl` traces, per pixel, the camera
+  ray and one shadow ray per point light with the path tracer's own code
+  (`trace`, `describe`, `lampAmount`), and writes which lights are blocked as
+  bits of an R8 image (`Renderer::lightMask_`). `mesh.hlsl` and `crowd.hlsl`
+  skip those lights (`light_mask.hlsli`). So the camera ray finds the surface
+  the raster pass draws, moved to the same texel centre, and the shadows come
+  from the same geometry as in the path tracer, people at their exact shapes:
+  skaters shadow the ice, fans the fans in front of them, the rig the roof
+  above it. Raster arena, broadcast shot, RTX 5070 Ti, D3D12: 7.3 -> 12.1 ms
+  median (90th percentile 7.4 -> 27.8 ms: the rays' cost follows the crowd's
+  animation). Without the hardware (Metal, `--software-rays`) point lights
+  cast no raster shadows; probe captures (world pixels) neither.
 - **Sprites**: camera-facing cards with cutout alpha, sheet animation and
   4/8-direction sheets (the row is chosen from the camera angle).
 - **Pixel-art resolution** (`pixelArt`, `pixelHeight`): the scene renders at a
@@ -297,14 +309,15 @@ its own BVH. Only `trace()` differs between the two; the shading, history,
 denoiser and compose are the same code.
 
 **Hardware rays** (`pathtrace_hw`, `PathTracer::buildAccelerationStructures`).
-Up to four bottom levels, each an instance of one top level whose
+Up to five bottom levels, each an instance of one top level whose
 `InstanceID()` is the index of its first item, so an item is
 `InstanceID() + PrimitiveIndex()`:
 
 | Bottom level | Holds | Built |
 | --- | --- | --- |
-| opaque triangles | the scene, world space (`triangles[]` lists them first) | when the scene changes |
-| sprite cards | non-opaque: the shader rejects transparent texels | with the scene |
+| still meshes | world-space triangles (first in `triangles[]`) | when the still set changes |
+| moving meshes | meshes changed in the last 30 frames (next in `triangles[]`) | every frame something changes |
+| sprite cards | non-opaque: the shader rejects transparent texels (last) | with the moving meshes |
 | seated people | one box per person (`CrowdRenderer::boxes`, the static top level's leaves) | at load, and on each refit during an event or the wave |
 | actors | one box per moving person, 64 slots (free ones skipped) | every frame |
 
@@ -326,7 +339,23 @@ Path-traced village in world pixels: 0.05%.
 sprite cards to world-space triangles and builds one BVH with a **binned
 surface-area heuristic** (16 bins per axis, leaves of up to 4 triangles,
 partitioning by the same bin formula as the cost evaluation so no split is
-empty). It is rebuilt only when a hash of transforms and materials changes.
+empty). It is rebuilt only when an entity's hash (transform, mesh, material;
+for sprites also the animation frame and the billboard's turn) changes.
+
+**Moving objects** (2026-11-30). `PathTracer::updateScene` hashes each mesh
+and sprite every frame. One that changed counts as moving for 30 frames
+(`kSettleFrames`): with hardware rays its triangles leave the still group,
+so a moving mesh rebuilds only the small moving group, not the scene; then it
+settles back (one full rebuild). Wherever something changed (its box before
+and after; an added or removed entity's box) goes into up to four boxes
+(`TraceData.movingMin/Max`; a fifth grows the box it enlarges least). Rays
+passing them report `crossedMoving` (`kRayTrackMoving`), like rays passing a
+crowd person, and those pixels keep a short history: 4 frames where the
+camera ray passes, 8 where a shadow or reflection ray does; while anything
+moves, still pixels keep 32 (bounce light changes). Before, any change cut
+every pixel to 6 frames, so an animated sprite kept the whole image noisy:
+path-traced `pixel_demo`, 400 frames, hardware vs software mean difference
+0.24 -> 0.04 of 255.
 The shader traverses **front to back**: both children's boxes are tested,
 the nearer is visited first, and stacked entries carry their entry distance
 so subtrees behind the closest hit are skipped. Textures are packed into one
@@ -660,13 +689,11 @@ above are pessimistic.
 
 - Path-traced walking cost (above). Next steps, cheapest first: reproject the
   previous probe's converged light into a new one; trace the eye probe at half
-  resolution; simpler far trees; cap secondary-ray distance. Then a two-level
-  BVH (per-mesh BLAS built once, TLAS per frame) so moving objects do not
-  rebuild everything, and a temporal denoiser with motion reprojection.
-- Hardware rays: the scene is one bottom level rebuilt whenever anything moves
-  (as the software BVH is); per-mesh bottom levels would make moving objects
-  cheap. Metal has no hardware path yet (Apple's intersection queries would
-  fit the same interface). In world-pixel mode with billboards, each probe
+  resolution; simpler far trees; cap secondary-ray distance. Then, for the
+  software walk, a second small BVH over the moving group (as the hardware
+  path has), and a temporal denoiser with motion reprojection.
+- Hardware rays: Metal has no hardware path yet (Apple's intersection queries
+  would fit the same interface). In world-pixel mode with billboards, each probe
   face rebuilds the scene with its own sprite camera inside one frame, and
   the CPU rewrites the shared triangle buffers between passes already
   recorded (true of the software path too).
@@ -675,24 +702,22 @@ above are pessimistic.
   static rest-pose BVHs. Only point/sun lights and one emissive sample per
   vertex (no ReSTIR); a moving person's pixels keep 4 frames, so they are
   noisier than the still arena; bounce light sees people as boxes (shadows
-  at the camera's first hit use their real shape); people
-  are drawn without raster shadows; the raster pass draws all 18,125 people
+  at the camera's first hit use their real shape); without ray-tracing
+  hardware people cast no raster shadows; the raster pass draws all 18,125 people
   every view (no culling or LOD), so world pixels (12 views) is slow.
 - Reprojection uses the nearest pixel (no filtering) and only the camera's
-  motion: other moving objects ghost for a few frames (the crowd's reactive
-  mask covers people).
+  motion: what moves keeps a short history instead (4 frames, the moving
+  boxes and the crowd's boxes) and so is noisier than the still image.
 - Ramp shading uses the *amount* of light, so colored light (a warm lantern,
   the sky's tint in bounce light) loses its hue in ramp mode.
 - One shadow map over the whole scene (fine for small levels; cascades are
-  needed for large ones); no raster shadows for point lights.
+  needed for large ones); point-light raster shadows need ray-tracing hardware.
 - Raster reflections are screen space: what is off screen or hidden is not
   reflected (the path tracer has no such limit), and roughness is ignored.
   Where a raster ray finds nothing the surface keeps all of its own light,
   while the path tracer always trades diffuse light for the reflection
   (Fresnel): at a low angle the path-traced ice mirrors the dark roof and
   stands and reads greyer than the raster ice. The path tracer is the right one.
-  The raster arena therefore shows no skater shadows (its lights are point
-  lights) and fewer reflections than the path-traced one.
 - No compute shaders in the RHI; one frame in flight; all buffers
   CPU-writable (no GPU-local static buffers, no sub-allocation).
 - World pixels: outlines stop at cube-face seams; the eye probe's

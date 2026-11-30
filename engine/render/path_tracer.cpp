@@ -12,16 +12,26 @@ using namespace rhi;
 namespace {
 using gpu::TraceData;
 constexpr u32 kAtlasSize = 1024;
-constexpr u32 kMovingHistoryFrames = 6; // after a scene change, every pixel keeps at most this many frames
+// A mesh counts as moving (its own group, rebuilt every frame it changes) for
+// this many frames after it last changed; then it settles into the still scene.
+constexpr u64 kSettleFrames = 30;
 constexpr u32 kMaxAccumulatedFrames = 512; // RGBA16F stops gaining precision beyond this
-// While a crowd animates: still pixels average at most this many frames (bounce
-// light and shadows from people change slowly), pixels a moving person may
-// cover keep this many (pathtrace.hlsl, the end of fsMain).
-constexpr f32 kCrowdStillHistory = 32.0f, kCrowdMovingHistory = 4.0f, kCrowdReflectedHistory = 8.0f; // poses hold 5 frames at 60 fps (12 fps clips)
+// While anything moves (a crowd, a mesh, a sprite): still pixels average at
+// most this many frames (bounce light and shadows change), pixels something
+// that moves may cover keep this many (pathtrace.hlsl, the end of fsMain).
+constexpr f32 kStillHistory = 32.0f, kMovingHistory = 4.0f, kReflectedHistory = 8.0f; // crowd poses hold 5 frames at 60 fps (12 fps clips)
 
 u64 hashBytes(u64 h, const void* data, size_t size) { // FNV-1a
   for (size_t i = 0; i < size; i++) h = (h ^ ((const u8*)data)[i]) * 1099511628211ull;
   return h;
+}
+
+// A local box moved into the world: the box around its eight transformed corners.
+Aabb worldBox(const Aabb& local, const mat4& world) {
+  Aabb b;
+  for (int c = 0; c < 8; c++)
+    b.grow(vec3(world * vec4(c & 1 ? local.max.x : local.min.x, c & 2 ? local.max.y : local.min.y, c & 4 ? local.max.z : local.min.z, 1.0f)));
+  return b;
 }
 } // namespace
 
@@ -39,7 +49,7 @@ PathTracer::PathTracer(Renderer& renderer) : r_(renderer) {
   hardware_ = dev.supportsRayQueries();
   if (hardware_) {
     l.bindings[6] = BindingType::AccelerationStructure;
-    topLevel_ = dev.createAccel({.maxInstances = 4, .name = "path tracer top level"});
+    topLevel_ = dev.createAccel({.maxInstances = kTopLevelInstances, .name = "path tracer top level"});
   }
   layout_ = dev.createBindGroupLayout(l);
   const char* shader = hardware_ ? "pathtrace_hw" : "pathtrace";
@@ -62,6 +72,18 @@ PathTracer::PathTracer(Renderer& renderer) : r_(renderer) {
     p.colorFormats[1] = capture ? Format::RGBA32F : Format::RGBA16F;
     pipelines_[capture] = dev.createPipeline(p);
     ACE_ASSERT(pipelines_[capture], "failed to create path tracing pipeline");
+  }
+  if (hardware_) { // raster point-light shadows: the same scene and crowd groups, one R8 target
+    PipelineDesc m;
+    m.name = "pt_lightmask_hw";
+    m.vertexShader = r_.loadShader("pt_lightmask_hw", ShaderStage::Vertex);
+    m.fragmentShader = r_.loadShader("pt_lightmask_hw", ShaderStage::Fragment);
+    m.bindGroupLayouts[0] = layout_;
+    m.bindGroupLayouts[1] = r_.crowd().traceLayout();
+    m.colorFormats[0] = Format::R8;
+    m.cull = CullMode::None;
+    lightMaskPipeline_ = dev.createPipeline(m);
+    ACE_ASSERT(lightMaskPipeline_, "failed to create the light mask pipeline");
   }
   BindGroupLayoutDesc cpl;
   cpl.bindings[0] = BindingType::Texture;
@@ -106,7 +128,7 @@ PathTracer::PathTracer(Renderer& renderer) : r_(renderer) {
 PathTracer::~PathTracer() {
   for (auto& [id, b] : buffers_) destroy(b);
   Device& dev = r_.device();
-  for (AccelHandle a : {opaqueAccel_, spriteAccel_, seatedAccel_, actorAccel_, topLevel_}) dev.destroy(a);
+  for (AccelHandle a : {stillAccel_.handle, movingAccel_.handle, spriteAccel_.handle, seatedAccel_, actorAccel_, topLevel_}) dev.destroy(a);
   dev.destroy(cornerBuffer_);
 }
 
@@ -195,8 +217,8 @@ PathTracer::Buffers& PathTracer::buffers(const Target& target, bool denoise, Tex
 
 // Binned surface-area heuristic: split where (area x triangles) of the two
 // halves is cheapest, trying 16 positions on each axis.
-// shortcut: a full rebuild whenever anything moves; upgrade to a two-level BVH
-// (per-mesh BLAS + refit TLAS) when moving objects in big scenes matter.
+// shortcut: the software walk rebuilds it whenever anything moves; a second
+// small BVH over the moving group (as the hardware path has) would fix that.
 static f32 area(const Aabb& b) {
   vec3 e = b.max - b.min;
   return e.x * e.y + e.y * e.z + e.z * e.x;
@@ -291,106 +313,242 @@ void PathTracer::buildBvh(std::vector<Triangle>& tris, std::vector<Node>& nodes)
   }
 }
 
-void PathTracer::rebuild(Scene& scene, Assets& assets, vec3 cameraRight, vec3 cameraPosition) {
-  // Pack every texture in use into the atlas, left to right in rows ("shelves").
-  // shortcut: fixed 1024x1024 atlas, rebuilt with the BVH; textures that do not
-  // fit are drawn untextured (with a warning). Grow or page it when that happens.
-  std::vector<u8> atlasPixels((size_t)kAtlasSize * kAtlasSize * 4, 255);
-  std::map<const Texture*, vec4> rects;
-  u32 penX = 0, penY = 0, shelf = 0;
-  auto place = [&](const Texture* tex) -> vec4 {
-    if (tex->width <= 1 && tex->height <= 1) return vec4(0.0f); // plain white: no texture
-    auto it = rects.find(tex);
-    if (it != rects.end()) return it->second;
-    if (penX + tex->width > kAtlasSize) {
-      penX = 0;
-      penY += shelf;
-      shelf = 0;
-    }
-    if (tex->width > kAtlasSize || penY + tex->height > kAtlasSize) {
-      ACE_WARN("path tracer: texture atlas is full; a %ux%u texture is drawn untextured", tex->width, tex->height);
-      return rects[tex] = vec4(0.0f);
-    }
-    for (u32 y = 0; y < tex->height; y++)
-      memcpy(&atlasPixels[((size_t)(penY + y) * kAtlasSize + penX) * 4], &tex->pixels[(size_t)y * tex->width * 4], (size_t)tex->width * 4);
-    vec4 rect((f32)penX, (f32)penY, (f32)tex->width, (f32)tex->height);
-    penX += tex->width;
-    shelf = std::max(shelf, tex->height);
-    return rects[tex] = rect;
-  };
+// ---------------------------------------------------------------- the scene
+//
+// The path tracer keeps the scene as world-space triangles (tris_), in three
+// groups: still meshes, moving meshes (changed in the last kSettleFrames
+// frames), then sprite cards. A change to a moving mesh or a sprite rewrites
+// only the groups after the still meshes; a change to the still set rebuilds
+// everything. (The software walk has one BVH over all of it and rebuilds it
+// whenever anything changes.) Whatever changed is also boxed (movingBoxes_):
+// rays passing those boxes keep a short history, so only that part of the
+// image starts over (pathtrace.hlsl, kRayTrackMoving).
 
-  std::vector<Triangle> tris;
-  auto addMesh = [&](const Mesh* mesh, const mat4& world, vec4 color, vec3 emissive, vec4 atlasRect, u32 flags, vec4 uvRect,
-                     f32 reflectivity = 0.0f, f32 roughness = 0.0f) {
-    mat3 nm = glm::transpose(glm::inverse(mat3(world)));
-    if (atlasRect.z > 0.0f) flags |= gpu::kTriTextured;
-    for (size_t i = 0; i + 2 < mesh->indices.size(); i += 3) {
-      const Vertex& a = mesh->vertices[mesh->indices[i]];
-      const Vertex& b = mesh->vertices[mesh->indices[i + 1]];
-      const Vertex& c = mesh->vertices[mesh->indices[i + 2]];
-      vec3 p0 = vec3(world * vec4(a.position, 1)), p1 = vec3(world * vec4(b.position, 1)), p2 = vec3(world * vec4(c.position, 1));
-      // Each corner's sRGB vertex color rides in the spare w of v0/e1/e2 as
-      // r + 256 g + 65536 b (exact in a float); the shader interpolates them
-      // like the raster path does. One color per triangle showed every terrain
-      // triangle as a flat patch ("squares") in path-traced images.
-      auto rgb = [](const Vertex& v) { return (f32)v.color[0] + 256.0f * v.color[1] + 65536.0f * v.color[2]; };
-      Triangle tri{};
-      tri.v0 = p0;
-      tri.e1 = p1 - p0;
-      tri.e2 = p2 - p0;
-      tri.packedColor0 = rgb(a);
-      tri.packedColor1 = rgb(b);
-      tri.packedColor2 = rgb(c);
-      tri.n0 = glm::normalize(nm * a.normal);
-      tri.n1 = glm::normalize(nm * b.normal);
-      tri.n2 = glm::normalize(nm * c.normal);
-      tri.color = toLinear(color); // the material color; vertex alpha is unused here (cutouts come from textures)
-      tri.emissive = toLinear(emissive);
-      tri.reflectivity = glm::clamp(reflectivity, 0.0f, 1.0f);
-      auto uv = [&](const Vertex& v) { return v.uv * vec2(uvRect.z, uvRect.w) + vec2(uvRect.x, uvRect.y); };
-      tri.uv0 = uv(a);
-      tri.uv1 = uv(b);
-      tri.uv2 = uv(c);
-      tri.flags = flags;
-      tri.roughness = std::max(roughness, 0.0f);
-      tri.atlasOrigin = vec2(atlasRect.x, atlasRect.y);
-      tri.atlasSize = vec2(atlasRect.z, atlasRect.w);
-      tris.push_back(tri);
+// Rebuilds the triangles when anything that shapes them changed (hashed per
+// entity, so a still scene costs only the hashes).
+void PathTracer::updateScene(Scene& scene, Assets& assets, vec3 cameraRight, vec3 cameraPosition) {
+  u64 frame = r_.frameIndex();
+  if (frame != movingBoxesFrame_) { // boxes collect over the frame (world pixels trace several views)
+    movingBoxes_.clear();
+    movingBoxesFrame_ = frame;
+  }
+  bool firstBuild = rebuildAll_; // everything there now is the still scene
+  rebuildAll_ = false;
+  bool changed = firstBuild;
+  u64 stillKey = 14695981039346656037ull; // which entities are still, and how they look
+  // Records the entity's look; true while it counts as moving.
+  auto track = [&](entt::entity e, u64 hash, const Aabb& box) {
+    Tracked& t = tracked_[(u32)e];
+    if (t.lastSeen == 0 && firstBuild) {
+      t.hash = hash; // part of the first build: still from the start
+    } else if (t.lastSeen == 0 || t.hash != hash) {
+      addMovingBox(t.lastSeen == 0 ? box : Aabb{glm::min(t.box.min, box.min), glm::max(t.box.max, box.max)}); // where it was and is
+      t.hash = hash;
+      t.changedFrame = frame;
+      changed = true;
     }
+    t.box = box;
+    t.lastSeen = frame;
+    return t.changedFrame != kNever && frame - t.changedFrame < kSettleFrames;
   };
-  for (auto [e, t, m] : scene.reg.view<Transform, MeshRenderer>().each())
-    addMesh(assets.mesh(m.mesh), t.world, m.color, m.emissive, place(assets.texture(m.texture)), m.worldTexels ? gpu::kTriWorldTexels : 0u, vec4(0, 0, 1, 1),
-            m.reflectivity, m.roughness);
+  for (auto [e, t, m] : scene.reg.view<Transform, MeshRenderer>().each()) {
+    u64 h = meshHash(t, m);
+    if (!track(e, h, worldBox(assets.mesh(m.mesh)->bounds, t.world))) stillKey = hashBytes(hashBytes(stillKey, &e, sizeof(e)), &h, sizeof(h));
+  }
+  f64 seconds = r_.time();
+  for (auto [e, t, s] : scene.reg.view<Transform, SpriteRenderer>().each())
+    track(e, spriteHash(t, s, seconds, cameraRight, cameraPosition), worldBox(assets.mesh("builtin:quad")->bounds, spriteModel(t, s, cameraRight)));
+  for (auto it = tracked_.begin(); it != tracked_.end();) { // removed entities: where they were
+    if (it->second.lastSeen == frame) {
+      ++it;
+      continue;
+    }
+    addMovingBox(it->second.box);
+    it = tracked_.erase(it);
+    changed = true;
+  }
+  if (!changed) return;
+  bool all = !hardware_ || stillKey != stillKey_ || firstBuild;
+  stillKey_ = stillKey;
+  rebuild(scene, assets, cameraRight, cameraPosition, all);
+}
+
+bool PathTracer::moving(entt::entity e) const {
+  auto it = tracked_.find((u32)e);
+  return it != tracked_.end() && it->second.changedFrame != kNever && r_.frameIndex() - it->second.changedFrame < kSettleFrames;
+}
+
+// Adds a box around something that changed this frame. At most 4 are kept
+// (TraceData.movingMin/Max): a fifth grows the box it enlarges least.
+void PathTracer::addMovingBox(const Aabb& box) {
+  if (movingBoxes_.size() < 4) {
+    movingBoxes_.push_back(box);
+    return;
+  }
+  auto merged = [&](const Aabb& a) { return Aabb{glm::min(a.min, box.min), glm::max(a.max, box.max)}; };
+  auto growth = [&](const Aabb& a) { return area(merged(a)) - area(a); };
+  Aabb& best = *std::min_element(movingBoxes_.begin(), movingBoxes_.end(), [&](const Aabb& a, const Aabb& b) { return growth(a) < growth(b); });
+  best = merged(best);
+}
+
+// Everything that shapes an entity's triangles, hashed.
+u64 PathTracer::meshHash(const Transform& t, const MeshRenderer& m) {
+  u64 h = hashBytes(14695981039346656037ull, &t.world, sizeof(mat4));
+  h = hashBytes(h, m.mesh.data(), m.mesh.size());
+  h = hashBytes(h, m.texture.data(), m.texture.size());
+  h = hashBytes(h, &m.color, sizeof(vec4));
+  h = hashBytes(h, &m.emissive, sizeof(vec3));
+  h = hashBytes(h, &m.worldTexels, sizeof(bool));
+  h = hashBytes(h, &m.reflectivity, sizeof(f32));
+  return hashBytes(h, &m.roughness, sizeof(f32));
+}
+u64 PathTracer::spriteHash(const Transform& t, const SpriteRenderer& s, f64 seconds, vec3 cameraRight, vec3 cameraPosition) {
+  vec4 uvRect = spriteUvRect(s, seconds, spriteDirection(s, t.world, cameraPosition)); // animation frame and view angle
+  mat4 model = spriteModel(t, s, cameraRight);                                        // billboards turn with the camera
+  u64 h = hashBytes(14695981039346656037ull, &model, sizeof(mat4));
+  h = hashBytes(h, s.texture.data(), s.texture.size());
+  h = hashBytes(h, &s.color, sizeof(vec4));
+  return hashBytes(h, &uvRect, sizeof(vec4));
+}
+mat4 PathTracer::spriteModel(const Transform& t, const SpriteRenderer& s, vec3 cameraRight) {
+  return (s.billboard ? uprightCard(t.world, cameraRight) : t.world) * glm::scale(mat4(1.0f), vec3(s.size, 1.0f));
+}
+
+// The atlas rectangle (x, y, width, height in texels) of a texture, packing it
+// in if it is new: left to right in rows ("shelves").
+// shortcut: fixed 1024x1024 atlas, repacked with every full rebuild; textures
+// that do not fit are drawn untextured (with a warning). Grow or page it when that happens.
+vec4 PathTracer::atlasRect(const Texture* tex) {
+  if (tex->width <= 1 && tex->height <= 1) return vec4(0.0f); // plain white: no texture
+  auto it = atlasRects_.find(tex);
+  if (it != atlasRects_.end()) return it->second;
+  if (atlasPen_.x + tex->width > kAtlasSize) atlasPen_ = glm::uvec3(0, atlasPen_.y + atlasPen_.z, 0); // next shelf
+  if (tex->width > kAtlasSize || atlasPen_.y + tex->height > kAtlasSize) {
+    ACE_WARN("path tracer: texture atlas is full; a %ux%u texture is drawn untextured", tex->width, tex->height);
+    return atlasRects_[tex] = vec4(0.0f);
+  }
+  for (u32 y = 0; y < tex->height; y++)
+    memcpy(&atlasPixels_[((size_t)(atlasPen_.y + y) * kAtlasSize + atlasPen_.x) * 4], &tex->pixels[(size_t)y * tex->width * 4], (size_t)tex->width * 4);
+  vec4 rect((f32)atlasPen_.x, (f32)atlasPen_.y, (f32)tex->width, (f32)tex->height);
+  atlasPen_.x += tex->width;
+  atlasPen_.z = std::max(atlasPen_.z, tex->height);
+  atlasDirty_ = true;
+  return atlasRects_[tex] = rect;
+}
+
+// Appends a mesh's triangles in world space, with everything the shader needs to shade them.
+void PathTracer::addMesh(const Mesh* mesh, const mat4& world, vec4 color, vec3 emissive, vec4 atlasRect, u32 flags, vec4 uvRect, f32 reflectivity,
+                         f32 roughness) {
+  mat3 nm = glm::transpose(glm::inverse(mat3(world)));
+  if (atlasRect.z > 0.0f) flags |= gpu::kTriTextured;
+  for (size_t i = 0; i + 2 < mesh->indices.size(); i += 3) {
+    const Vertex& a = mesh->vertices[mesh->indices[i]];
+    const Vertex& b = mesh->vertices[mesh->indices[i + 1]];
+    const Vertex& c = mesh->vertices[mesh->indices[i + 2]];
+    vec3 p0 = vec3(world * vec4(a.position, 1)), p1 = vec3(world * vec4(b.position, 1)), p2 = vec3(world * vec4(c.position, 1));
+    // Each corner's sRGB vertex color rides in the spare w of v0/e1/e2 as
+    // r + 256 g + 65536 b (exact in a float); the shader interpolates them
+    // like the raster path does. One color per triangle showed every terrain
+    // triangle as a flat patch ("squares") in path-traced images.
+    auto rgb = [](const Vertex& v) { return (f32)v.color[0] + 256.0f * v.color[1] + 65536.0f * v.color[2]; };
+    Triangle tri{};
+    tri.v0 = p0;
+    tri.e1 = p1 - p0;
+    tri.e2 = p2 - p0;
+    tri.packedColor0 = rgb(a);
+    tri.packedColor1 = rgb(b);
+    tri.packedColor2 = rgb(c);
+    tri.n0 = glm::normalize(nm * a.normal);
+    tri.n1 = glm::normalize(nm * b.normal);
+    tri.n2 = glm::normalize(nm * c.normal);
+    tri.color = toLinear(color); // the material color; vertex alpha is unused here (cutouts come from textures)
+    tri.emissive = toLinear(emissive);
+    tri.reflectivity = glm::clamp(reflectivity, 0.0f, 1.0f);
+    auto uv = [&](const Vertex& v) { return v.uv * vec2(uvRect.z, uvRect.w) + vec2(uvRect.x, uvRect.y); };
+    tri.uv0 = uv(a);
+    tri.uv1 = uv(b);
+    tri.uv2 = uv(c);
+    tri.flags = flags;
+    tri.roughness = std::max(roughness, 0.0f);
+    tri.atlasOrigin = vec2(atlasRect.x, atlasRect.y);
+    tri.atlasSize = vec2(atlasRect.z, atlasRect.w);
+    tris_.push_back(tri);
+  }
+}
+
+// Rebuilds the triangles from the still meshes on (`all`), or only the moving
+// meshes and sprite cards after them, then the lights and the GPU copies.
+void PathTracer::rebuild(Scene& scene, Assets& assets, vec3 cameraRight, vec3 cameraPosition, bool all) {
+  if (all) {
+    atlasPixels_.assign((size_t)kAtlasSize * kAtlasSize * 4, 255);
+    atlasRects_.clear();
+    atlasPen_ = glm::uvec3(0);
+    atlasDirty_ = true;
+    tris_.clear();
+  }
+  auto addMeshes = [&](bool movingOnes) {
+    for (auto [e, t, m] : scene.reg.view<Transform, MeshRenderer>().each())
+      if (moving(e) == movingOnes)
+        addMesh(assets.mesh(m.mesh), t.world, m.color, m.emissive, atlasRect(assets.texture(m.texture)), m.worldTexels ? gpu::kTriWorldTexels : 0u,
+                vec4(0, 0, 1, 1), m.reflectivity, m.roughness);
+  };
+  if (all) {
+    addMeshes(false);
+    stillTriangles_ = (u32)tris_.size();
+  }
+  tris_.resize(stillTriangles_);
+  addMeshes(true);
+  movingTriangles_ = (u32)tris_.size() - stillTriangles_;
   const Mesh* quad = assets.mesh("builtin:quad");
   f64 seconds = r_.time();
-  for (auto [e, t, s] : scene.reg.view<Transform, SpriteRenderer>().each()) {
-    mat4 model = (s.billboard ? uprightCard(t.world, cameraRight) : t.world) * glm::scale(mat4(1.0f), vec3(s.size, 1.0f));
-    addMesh(quad, model, s.color, vec3(0.0f), place(assets.texture(s.texture)), gpu::kTriSprite, spriteUvRect(s, seconds, spriteDirection(s, t.world, cameraPosition)));
-  }
-  r_.device().writeTexture(atlas_, atlasPixels.data());
+  for (auto [e, t, s] : scene.reg.view<Transform, SpriteRenderer>().each())
+    addMesh(quad, spriteModel(t, s, cameraRight), s.color, vec3(0.0f), atlasRect(assets.texture(s.texture)), gpu::kTriSprite,
+            spriteUvRect(s, seconds, spriteDirection(s, t.world, cameraPosition)));
+  if (atlasDirty_) r_.device().writeTexture(atlas_, atlasPixels_.data());
+  atlasDirty_ = false;
 
   std::vector<Node> nodes;
-  if (hardware_) {
-    // The hardware builds its own structure: only the opaque triangles have to
-    // come first, the sprite cards after them (two bottom levels).
-    std::stable_partition(tris.begin(), tris.end(), [](const Triangle& t) { return (t.flags & gpu::kTriSprite) == 0; });
-    nodes.push_back(Node{}); // unused, but buffers cannot be empty
-  } else {
-    buildBvh(tris, nodes);
-  }
-  if (tris.empty()) tris.push_back(Triangle{});
+  if (hardware_) nodes.push_back(Node{}); // the hardware builds its own structures; buffers cannot be empty
+  else buildBvh(tris_, nodes);           // reorders tris_ (the software walk has no groups)
+  if (tris_.empty()) tris_.push_back(Triangle{});
+  std::vector<gpu::EmissiveTriangle> lights = emissiveTriangles();
 
-  // Emissive triangles, by their final (post-BVH) index, for direct light
-  // sampling. Each is picked with probability proportional to its power (area x
-  // brightness): with uniform picking, a few big flood panels next to a thousand
-  // tiny scoreboard pixels got almost no samples, and the image was noisy.
-  // The shader searches the cumulative probabilities (z) and divides by w.
+  Device& dev = r_.device();
+  bool grew = false;
+  auto fit = [&](BufferHandle& buffer, u64& capacity, u64 bytes, const char* name) {
+    if (bytes <= capacity) return;
+    if (buffer) dev.destroy(buffer);
+    capacity = bytes * 3 / 2;
+    buffer = dev.createBuffer({capacity, BufferUsage_Storage, name});
+    grew = true;
+  };
+  dev.waitIdle(); // the previous frame may still be reading these buffers
+  fit(nodeBuffer_, nodeCapacity_, nodes.size() * sizeof(Node), "bvh nodes");
+  fit(triBuffer_, triCapacity_, tris_.size() * sizeof(Triangle), "bvh triangles");
+  fit(lightBuffer_, lightCapacity_, lights.size() * sizeof(gpu::EmissiveTriangle), "bvh lights");
+  u32 first = all || grew ? 0 : stillTriangles_; // the still triangles are already there
+  dev.writeBuffer(nodeBuffer_, 0, nodes.data(), nodes.size() * sizeof(Node));
+  dev.writeBuffer(triBuffer_, (u64)first * sizeof(Triangle), tris_.data() + first, (tris_.size() - first) * sizeof(Triangle));
+  dev.writeBuffer(lightBuffer_, 0, lights.data(), lights.size() * sizeof(gpu::EmissiveTriangle));
+  if (grew && group_) {
+    dev.destroy(group_); // recreated in render() against the new buffers
+    group_ = {};
+  }
+  if (hardware_) createSceneAccels(all);
+}
+
+// Emissive triangles, by index into tris_, for direct light sampling. Each is
+// picked with probability proportional to its power (area x brightness): with
+// uniform picking, a few big flood panels next to a thousand tiny scoreboard
+// pixels got almost no samples, and the image was noisy. The shader searches
+// the cumulative probabilities and divides by the probability.
+std::vector<gpu::EmissiveTriangle> PathTracer::emissiveTriangles() {
   std::vector<gpu::EmissiveTriangle> lights;
   f64 totalPower = 0.0;
-  for (u32 i = 0; i < tris.size(); i++) {
-    f32 area = 0.5f * glm::length(glm::cross(tris[i].e1, tris[i].e2));
-    f32 brightness = glm::dot(tris[i].emissive, vec3(0.2126f, 0.7152f, 0.0722f));
-    if (glm::compMax(tris[i].emissive) <= 0.0f || area <= 0.0f) continue;
+  for (u32 i = 0; i < tris_.size(); i++) {
+    f32 area = 0.5f * glm::length(glm::cross(tris_[i].e1, tris_[i].e2));
+    f32 brightness = glm::dot(tris_[i].emissive, vec3(0.2126f, 0.7152f, 0.0722f));
+    if (glm::compMax(tris_[i].emissive) <= 0.0f || area <= 0.0f) continue;
     f32 power = area * std::max(brightness, 1e-6f); // turned into a probability below
     lights.push_back({i, area, 0.0f, power});
     totalPower += power;
@@ -404,79 +562,60 @@ void PathTracer::rebuild(Scene& scene, Assets& assets, vec3 cameraRight, vec3 ca
   if (!lights.empty()) lights.back().cumulativeProbability = 1.0f; // rounding must not leave a gap at the end
   lightCount_ = (u32)lights.size();
   if (lights.empty()) lights.push_back({}); // buffers cannot be empty
-
-  Device& dev = r_.device();
-  bool grew = false;
-  auto fit = [&](BufferHandle& buffer, u64& capacity, u64 bytes, const char* name) {
-    if (bytes <= capacity) return;
-    if (buffer) dev.destroy(buffer);
-    capacity = bytes * 3 / 2;
-    buffer = dev.createBuffer({capacity, BufferUsage_Storage, name});
-    grew = true;
-  };
-  dev.waitIdle(); // the previous frame may still be reading these buffers
-  fit(nodeBuffer_, nodeCapacity_, nodes.size() * sizeof(Node), "bvh nodes");
-  fit(triBuffer_, triCapacity_, tris.size() * sizeof(Triangle), "bvh triangles");
-  dev.writeBuffer(nodeBuffer_, 0, nodes.data(), nodes.size() * sizeof(Node));
-  fit(lightBuffer_, lightCapacity_, lights.size() * sizeof(gpu::EmissiveTriangle), "bvh lights");
-  dev.writeBuffer(triBuffer_, 0, tris.data(), tris.size() * sizeof(Triangle));
-  dev.writeBuffer(lightBuffer_, 0, lights.data(), lights.size() * sizeof(gpu::EmissiveTriangle));
-  if (grew && group_) {
-    dev.destroy(group_); // recreated in render() against the new buffers
-    group_ = {};
-  }
-  if (hardware_) {
-    u32 opaque = (u32)std::count_if(tris.begin(), tris.end(), [](const Triangle& t) { return (t.flags & gpu::kTriSprite) == 0; });
-    createSceneAccels(tris, opaque);
-  }
+  return lights;
 }
 
-// The scene's two bottom levels (opaque triangles, sprite cards), created for
-// the current triangle counts and built at the next buildAccelerationStructures.
-void PathTracer::createSceneAccels(const std::vector<Triangle>& tris, u32 opaqueCount) {
+// The scene's bottom levels, one per group of tris_ (still meshes, moving
+// meshes, sprite cards), built at the next buildAccelerationStructures. The
+// still one is only re-created with `all`.
+void PathTracer::createSceneAccels(bool all) {
   Device& dev = r_.device();
   std::vector<vec3> corners;
-  corners.reserve(tris.size() * 3);
-  for (const Triangle& t : tris) corners.insert(corners.end(), {t.v0, t.v0 + t.e1, t.v0 + t.e2});
+  corners.reserve(tris_.size() * 3);
+  for (const Triangle& t : tris_) corners.insert(corners.end(), {t.v0, t.v0 + t.e1, t.v0 + t.e2});
   u64 bytes = corners.size() * sizeof(vec3);
   if (bytes > cornerCapacity_) {
     dev.destroy(cornerBuffer_);
     cornerCapacity_ = bytes * 3 / 2;
     cornerBuffer_ = dev.createBuffer({cornerCapacity_, BufferUsage_AccelInput, "path tracer triangle corners"});
+    all = true; // every bottom level reads the new buffer
   }
-  dev.writeBuffer(cornerBuffer_, 0, corners.data(), bytes);
-  dev.destroy(opaqueAccel_);
-  dev.destroy(spriteAccel_);
-  opaqueAccel_ = spriteAccel_ = {};
-  opaqueTriangles_ = opaqueCount;
-  u32 spriteCount = (u32)tris.size() - opaqueCount;
-  if (opaqueCount > 0) {
-    AccelDesc d{.geometryCount = 1, .name = "path tracer opaque triangles"};
-    d.geometries[0] = {cornerBuffer_, 0, opaqueCount};
-    opaqueAccel_ = dev.createAccel(d);
-  }
-  if (spriteCount > 0) {
-    AccelDesc d{.geometryCount = 1, .name = "path tracer sprites"};
-    d.geometries[0] = {cornerBuffer_, (u64)opaqueCount * 3 * sizeof(vec3), spriteCount, false, false}; // not opaque: the shader tests the texels
-    spriteAccel_ = dev.createAccel(d);
-  }
-  sceneAccelDirty_ = true;
+  u32 first = all ? 0 : stillTriangles_;
+  dev.writeBuffer(cornerBuffer_, (u64)first * 3 * sizeof(vec3), corners.data() + (size_t)first * 3, bytes - (u64)first * 3 * sizeof(vec3));
+  // The triangles [start, start + count) as a bottom level; kept (and rebuilt
+  // in place) while the range is the same.
+  auto group = [&](SceneAccel& a, u32 start, u32 count, bool opaque, const char* name) {
+    if (a.handle && a.start == start && a.count == count && !all) return;
+    dev.destroy(a.handle);
+    a = {{}, start, count};
+    if (count == 0) return;
+    AccelDesc d{.geometryCount = 1, .name = name};
+    d.geometries[0] = {cornerBuffer_, (u64)start * 3 * sizeof(vec3), count, false, opaque};
+    a.handle = dev.createAccel(d);
+  };
+  if (all) group(stillAccel_, 0, stillTriangles_, true, "path tracer still meshes");
+  group(movingAccel_, stillTriangles_, movingTriangles_, true, "path tracer moving meshes");
+  u32 sprites = (u32)tris_.size() - stillTriangles_ - movingTriangles_;
+  group(spriteAccel_, stillTriangles_ + movingTriangles_, sprites, false, "path tracer sprites"); // not opaque: the shader tests the texels
+  stillAccelDirty_ |= all;
+  dynamicAccelDirty_ = true;
 }
 
-// Builds what changed and the top level over it. The scene's bottom levels
-// change with the scene, the seated crowd's with its boxes (a load, or a refit
-// during an event), the actors' every frame. The crowd's bottom levels are
-// re-created when a crowd loads (a new boxes buffer, a new count).
+// Builds what changed and the top level over it. The still meshes change with
+// the still set, the moving meshes and sprites with any change, the seated
+// crowd with its boxes (a load, or a refit during an event), the actors every
+// frame. The crowd's bottom levels are re-created when a crowd loads (a new
+// boxes buffer, a new count).
 void PathTracer::buildAccelerationStructures(CommandList& cmd) {
   Device& dev = r_.device();
   CrowdRenderer& crowd = r_.crowd();
-  bool changed = false;
-  if (sceneAccelDirty_) {
-    if (opaqueAccel_) cmd.buildAccel(opaqueAccel_);
-    if (spriteAccel_) cmd.buildAccel(spriteAccel_);
-    sceneAccelDirty_ = false;
-    changed = true;
+  bool changed = stillAccelDirty_ || dynamicAccelDirty_;
+  if (stillAccelDirty_ && stillAccel_.handle) cmd.buildAccel(stillAccel_.handle);
+  if (dynamicAccelDirty_) {
+    if (movingAccel_.handle) cmd.buildAccel(movingAccel_.handle);
+    if (spriteAccel_.handle) cmd.buildAccel(spriteAccel_.handle);
   }
+  stillAccelDirty_ = dynamicAccelDirty_ = false;
   u32 seated = crowd.active() ? crowd.seatedPeople() : 0;
   if (crowd.active() && (crowd.boxes().id != crowdBoxesId_ || seated != seatedCount_)) {
     dev.destroy(seatedAccel_);
@@ -505,11 +644,12 @@ void PathTracer::buildAccelerationStructures(CommandList& cmd) {
     actorsFrame_ = r_.frameIndex();
     changed = true;
   }
-  // The top level: rebuilt when a bottom level was (its contents moved) or the set of instances changed.
-  AccelInstance instances[4];
+  // The top level: rebuilt when a bottom level was (its contents moved) or the
+  // set of instances changed. InstanceID = the instance's first triangle or person.
+  AccelInstance instances[kTopLevelInstances];
   u32 count = 0;
-  if (opaqueAccel_) instances[count++] = {.bottom = opaqueAccel_, .id = 0};
-  if (spriteAccel_) instances[count++] = {.bottom = spriteAccel_, .id = opaqueTriangles_};
+  for (const SceneAccel* a : {&stillAccel_, &movingAccel_, &spriteAccel_})
+    if (a->handle) instances[count++] = {.bottom = a->handle, .id = a->start};
   if (crowd.active() && seatedAccel_) instances[count++] = {.bottom = seatedAccel_, .id = 0};
   if (actors) instances[count++] = {.bottom = actorAccel_, .id = seated};
   u64 set = 0;
@@ -518,15 +658,23 @@ void PathTracer::buildAccelerationStructures(CommandList& cmd) {
   topLevelSet_ = set;
 }
 
+// ---------------------------------------------------------------- frames
+
+// The scene's GPU data, up to date for this frame (steps 1 and 2 of render).
+void PathTracer::prepareScene(CommandList& cmd, Scene& scene, Assets& assets, const Target& target, vec3& cameraPosition) {
+  vec3 cameraRight;
+  spriteCamera(scene, target, cameraRight, cameraPosition);
+  updateScene(scene, assets, cameraRight, cameraPosition);
+  if (hardware_) buildAccelerationStructures(cmd);
+}
+
 // One path-traced frame into `target`, in five steps:
-//   1. the sprite camera   2. the BVH (rebuilt only when the scene changed)
+//   1. the sprite camera   2. the scene (rebuilt only where it changed)
 //   3. the frame's constants   4. the history (what last frame's light is worth)
 //   5. the GPU passes: trace, keep normal/depth, denoise, compose.
 void PathTracer::render(CommandList& cmd, Scene& scene, Assets& assets, const mat4& view, const mat4& proj, const Target& target) {
-  vec3 cameraRight, cameraPosition;
-  spriteCamera(scene, target, cameraRight, cameraPosition);
-  updateBvh(scene, assets, cameraRight, cameraPosition);
-  if (hardware_) buildAccelerationStructures(cmd);
+  vec3 cameraPosition;
+  prepareScene(cmd, scene, assets, target, cameraPosition);
   const Texture* palette = assets.texture(scene.settings.palette); // white 1x1 when unset
   bindScene(palette);
   TraceData d = frameData(scene, view, proj, target, cameraPosition);
@@ -534,6 +682,33 @@ void PathTracer::render(CommandList& cmd, Scene& scene, Assets& assets, const ma
   u32 parity = 0;
   if (!advanceHistory(d, view, proj, target, palette->handle, denoise, parity)) return; // settled: keep the image
   recordPasses(cmd, d, target, buffers(target, denoise, palette->handle), parity, denoise);
+}
+
+// Raster point-light shadows: traces into `mask` (R8, `size` pixels, the
+// raster camera's view) which point lights each pixel cannot see
+// (pt_lightmask_hw.hlsl). Returns false, drawing nothing, without ray-tracing
+// hardware or point lights: then point lights cast no raster shadows.
+bool PathTracer::renderLightMask(CommandList& cmd, Scene& scene, Assets& assets, const mat4& view, const mat4& proj, TextureHandle mask, vec2 size) {
+  if (!hardware_ || gatherLights(scene, vec3(glm::inverse(view)[3])).pointCount == 0) return false;
+  Target target;
+  target.viewport = vec4(0.0f, 0.0f, size.x, size.y);
+  target.textureSize = size;
+  target.spriteCamera = glm::inverse(view);
+  vec3 cameraPosition;
+  prepareScene(cmd, scene, assets, target, cameraPosition);
+  bindScene(assets.texture(scene.settings.palette));
+  TraceData d = frameData(scene, view, proj, target, cameraPosition);
+  u32 offset = r_.pushUniform(&d, sizeof(d));
+  RenderPassDesc pass;
+  pass.name = "point-light shadow mask";
+  pass.color[0].texture = mask; // every pixel is written
+  cmd.beginRenderPass(pass);
+  cmd.setPipeline(lightMaskPipeline_);
+  cmd.setBindGroup(0, group_, {&offset, 1});
+  r_.crowd().bindTrace(cmd);
+  cmd.draw(3);
+  cmd.endRenderPass();
+  return true;
 }
 
 // Where billboard sprites turn to. Probe captures skip sprites for primary
@@ -548,44 +723,6 @@ void PathTracer::spriteCamera(Scene& scene, const Target& target, vec3& cameraRi
     findSun(scene, sun, sunColor);
     cameraRight = fabsf(sun.y) < 0.999f ? glm::cross(vec3(0, 1, 0), sun) : vec3(1, 0, 0);
     cameraPosition = sun * 10000.0f;
-  }
-}
-
-// Rebuilds the triangles and the BVH when anything that changes the geometry
-// or its materials changed (hashed, so a still scene costs only the hash).
-void PathTracer::updateBvh(Scene& scene, Assets& assets, vec3 cameraRight, vec3 cameraPosition) {
-  u64 sh = 14695981039346656037ull;
-  for (auto [e, t, m] : scene.reg.view<Transform, MeshRenderer>().each()) {
-    sh = hashBytes(sh, &t.world, sizeof(mat4));
-    sh = hashBytes(sh, m.mesh.data(), m.mesh.size());
-    sh = hashBytes(sh, m.texture.data(), m.texture.size());
-    sh = hashBytes(sh, &m.color, sizeof(vec4));
-    sh = hashBytes(sh, &m.emissive, sizeof(vec3));
-    sh = hashBytes(sh, &m.worldTexels, sizeof(bool));
-    sh = hashBytes(sh, &m.reflectivity, sizeof(f32));
-    sh = hashBytes(sh, &m.roughness, sizeof(f32));
-  }
-  f64 seconds = r_.time();
-  for (auto [e, t, s] : scene.reg.view<Transform, SpriteRenderer>().each()) {
-    vec4 uvRect = spriteUvRect(s, seconds, spriteDirection(s, t.world, cameraPosition)); // animation frame and view angle
-    sh = hashBytes(sh, &t.world, sizeof(mat4));
-    sh = hashBytes(sh, s.texture.data(), s.texture.size());
-    sh = hashBytes(sh, &s.color, sizeof(vec4));
-    sh = hashBytes(sh, &s.size, sizeof(vec2));
-    sh = hashBytes(sh, &uvRect, sizeof(vec4));
-    if (s.billboard) sh = hashBytes(sh, &cameraRight, sizeof(vec3)); // billboards turn with the camera
-  }
-  if (sh != sceneHash_ || !nodeBuffer_) {
-    sceneHash_ = sh;
-    rebuild(scene, assets, cameraRight, cameraPosition);
-    // Moving objects: keep a short history instead of restarting, trading a
-    // little ghosting for far less noise. Every pixel's frame count is cut
-    // once (pathtrace.hlsl reads `clamp`).
-    // shortcut: no per-object motion vectors; a moved mesh ghosts for a few frames.
-    for (auto& [slot, h] : history_) {
-      h.frame = std::min(h.frame, kMovingHistoryFrames);
-      h.clamp = true;
-    }
   }
 }
 
@@ -619,11 +756,15 @@ TraceData PathTracer::frameData(Scene& scene, const mat4& view, const mat4& proj
   d.sunColor = lights.sunColor;
   for (u32 i = 0; i < lights.pointCount; i++) d.pointLights[i] = lights.points[i];
   d.pointLightCount = lights.pointCount;
-  CrowdRenderer& crowd = r_.crowd();
-  if (crowd.active()) {
-    d.historyStill = kCrowdStillHistory;
-    d.historyMoving = kCrowdMovingHistory;
-    d.historyReflected = kCrowdReflectedHistory;
+  if (r_.crowd().active() || !movingBoxes_.empty()) {
+    d.historyStill = kStillHistory;
+    d.historyMoving = kMovingHistory;
+    d.historyReflected = kReflectedHistory;
+  }
+  d.movingBoxCount = (u32)movingBoxes_.size();
+  for (u32 k = 0; k < d.movingBoxCount; k++) {
+    d.movingMin[k] = vec4(movingBoxes_[k].min, 0.0f);
+    d.movingMax[k] = vec4(movingBoxes_[k].max, 0.0f);
   }
   // Clouds frozen at time 0: their slow drift would change this data every
   // frame and restart the accumulation; it is invisible in the bounce light.
@@ -658,6 +799,8 @@ bool PathTracer::advanceHistory(TraceData& d, const mat4& view, const mat4& proj
   TraceData keyData = d;
   keyData.invViewProj = mat4(0.0f);
   keyData.view = mat4(0.0f);
+  keyData.movingBoxCount = 0; // what moves restarts only the pixels it touches (the shader)
+  for (int k = 0; k < 4; k++) keyData.movingMin[k] = keyData.movingMax[k] = vec4(0.0f);
   u64 vh = hashBytes(14695981039346656037ull, &keyData, sizeof(keyData));
   u32 key[5] = {target.color.id, target.normalDepth.id, target.capture ? 1u : 0u, palette.id, denoise ? 1u : 0u};
   vh = hashBytes(vh, key, sizeof(key));
@@ -687,9 +830,7 @@ bool PathTracer::advanceHistory(TraceData& d, const mat4& view, const mat4& proj
   d.viewportOrigin = vec2(target.viewport.x, target.viewport.y);
   d.viewportSize = vec2(target.viewport.z, target.viewport.w);
   d.reuseHistory = continuous;
-  d.cutHistoryTo = h.clamp ? (f32)kMovingHistoryFrames : 0.0f;
   d.maxHistoryFrames = (f32)(kMaxAccumulatedFrames - 1);
-  h.clamp = false;
   parity = h.parity;
   h.parity ^= 1u;
   h.prevViewProj = viewProj;

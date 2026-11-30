@@ -70,6 +70,7 @@ struct RasterView {
   bool clear = true;   // clear the targets (first view drawn into them)
   bool capture = false; // probe atlas: normal/depth target is RGBA32F instead of RGBA16F
   bool meshes = true, sprites = true; // what to draw (the shadow map always includes everything)
+  bool lightMask = false; // the light mask holds this view's point-light shadows (same targets and camera)
 };
 
 class Renderer {
@@ -133,6 +134,7 @@ private:
   rhi::SamplerHandle nearestSampler_;
 
   rhi::TextureHandle color_, normalDepth_, depth_;
+  rhi::TextureHandle lightMask_; // per pixel, the point lights it cannot see (pt_lightmask_hw.hlsl)
   // Screen-space reflections for raster scenes with mirror surfaces.
   void drawReflections(rhi::CommandList& cmd, const mat4& view, const mat4& proj);
   rhi::BindGroupLayoutHandle reflectionLayout_;
