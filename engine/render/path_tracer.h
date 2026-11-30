@@ -1,5 +1,5 @@
 // CPU side of the path tracer: flattens the scene's meshes into world-space
-// triangles, builds a BVH over them and uploads both for pathtrace.slang.
+// triangles, builds a BVH over them and uploads both for pathtrace.hlsl.
 #pragma once
 #include "render/renderer.h"
 #include <unordered_map>
@@ -33,7 +33,7 @@ public:
   };
   struct Triangle {
     vec4 v0, e1, e2, n0, n1, n2, color, emissive; // w of v0/e1/e2: packed vertex colors
-    vec4 uv01, uv2Flags, atlas; // see pathtrace.slang
+    vec4 uv01, uv2Flags, atlas; // see pathtrace.hlsl
   };
   // Builds a BVH in place (reorders `tris`). Exposed for tests.
   static void buildBvh(std::vector<Triangle>& tris, std::vector<Node>& nodes);

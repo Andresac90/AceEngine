@@ -1,7 +1,7 @@
 // Final pass: takes the (possibly low-resolution) scene image and writes the
 // output image. Adds sky, depth/normal outlines and tone mapping, and performs
 // the hard-pixel upscale with a sub-texel scroll offset for smooth camera motion.
-#include "common.slangh"
+#include "common.hlsli"
 
 struct PresentData {
   float4 rect;     // xy: first visible texel (may be fractional), zw: visible size in texels

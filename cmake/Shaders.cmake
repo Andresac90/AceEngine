@@ -1,6 +1,9 @@
-# Shader build: every engine/shaders/*.slang is compiled by slangc into SPIR-V,
-# one file per entry point (<name>.vs.spv / <name>.fs.spv). Vulkan consumes the
-# SPIR-V directly, Metal transpiles it at load time, D3D12 gets DXIL (Windows).
+# Shader build. The shaders are plain HLSL (engine/shaders/*.hlsl, shared code in
+# *.hlsli): no Slang-only syntax, and they also pass glslang's HLSL front end.
+# They are compiled by slangc, which reads HLSL, because Microsoft's DXC has no
+# macOS arm64 release. Each file's vsMain and fsMain become one file per entry
+# point (<name>.vs.spv / <name>.fs.spv). Vulkan consumes the SPIR-V directly,
+# Metal transpiles it at load time, D3D12 gets DXIL (Windows).
 set(ACE_SLANG_VERSION 2026.22)
 # slangc is a host tool: when cross-compiling (iOS, Android) do not look in the target sysroot.
 find_program(SLANGC slangc HINTS $ENV{HOME}/.cache/ace/slang/bin ${CMAKE_BINARY_DIR}/_slang/bin NO_CMAKE_FIND_ROOT_PATH)
@@ -21,10 +24,10 @@ if(NOT SLANGC)
 endif()
 message(STATUS "slangc: ${SLANGC}")
 
-# ace_compile_shaders(<target> <out_dir> <shader.slang>...)
+# ace_compile_shaders(<target> <out_dir> <shader.hlsl>...)
 function(ace_compile_shaders target out_dir)
   set(outputs)
-  file(GLOB _includes ${CMAKE_SOURCE_DIR}/engine/shaders/*.slangh)
+  file(GLOB _includes ${CMAKE_SOURCE_DIR}/engine/shaders/*.hlsli)
   foreach(src ${ARGN})
     get_filename_component(name ${src} NAME_WE)
     foreach(stage vs fs)
@@ -38,7 +41,7 @@ function(ace_compile_shaders target out_dir)
       set(out ${out_dir}/${name}.${stage}.spv)
       add_custom_command(OUTPUT ${out}
         COMMAND ${CMAKE_COMMAND} -E make_directory ${out_dir}
-        COMMAND ${SLANGC} ${src} -target spirv -profile spirv_1_3 -entry ${entry} -stage ${slang_stage}
+        COMMAND ${SLANGC} -lang hlsl ${src} -target spirv -profile spirv_1_3 -entry ${entry} -stage ${slang_stage}
                 -matrix-layout-column-major -O2 -o ${out}
         DEPENDS ${src} ${_includes} VERBATIM
         COMMENT "slangc ${name}.${stage}")
@@ -46,7 +49,7 @@ function(ace_compile_shaders target out_dir)
       if(WIN32) # DXIL for the D3D12 backend; slangc ships dxcompiler on Windows.
         set(out_dx ${out_dir}/${name}.${stage}.dxil)
         add_custom_command(OUTPUT ${out_dx}
-          COMMAND ${SLANGC} ${src} -target dxil -profile sm_6_0 -entry ${entry} -stage ${slang_stage}
+          COMMAND ${SLANGC} -lang hlsl ${src} -target dxil -profile sm_6_0 -entry ${entry} -stage ${slang_stage}
                   -matrix-layout-column-major -O2 -o ${out_dx}
           DEPENDS ${src} ${_includes} VERBATIM)
         list(APPEND outputs ${out_dx})

@@ -9,10 +9,10 @@ using json = nlohmann::json;
 
 namespace {
 using GpuMember = CrowdRenderer::GpuMember;
-struct GpuTri { // CrowdTri in pathtrace.slang
+struct GpuTri { // CrowdTri in pathtrace.hlsl
   vec4 v0, e1, e2, n0, n1, n2;
 };
-struct DrawData { // CrowdDraw in crowd.slang
+struct DrawData { // CrowdDraw in crowd.hlsl
   vec4 time, counts, events[3], wave, bounds;
   vec4 info; // x: first list entry, y: first vertex of the model, z: vertices per person
 };
@@ -597,20 +597,20 @@ void CrowdRenderer::update(Scene& scene, Assets& assets, f64 seconds) {
   }
 }
 
-// Same hash as pcgHash in common.slangh (the reaction delay must match the shader's).
+// Same hash as pcgHash in common.hlsli (the reaction delay must match the shader's).
 static u32 pcgHash(u32 v) {
   u32 state = v * 747796405u + 2891336453u;
   u32 word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
   return (word >> 22u) ^ word;
 }
 
-// Mirror of crowdFrame in crowd.slangh.
+// Mirror of crowdFrame in crowd.hlsli.
 u32 CrowdRenderer::frameAt(u32 clip, u32 frames, f32 seconds) const {
   i32 f = (i32)floorf(seconds * data_.counts.z), n = (i32)frames;
   return (u32)(pack_.clipLoops[clip] ? ((f % n) + n) % n : glm::clamp(f, 0, n - 1));
 }
 
-// Mirror of crowdAnim in crowd.slangh: the override clip a person blends in at
+// Mirror of crowdAnim in crowd.hlsli: the override clip a person blends in at
 // time `t`, its local time and its weight (0 = idle only).
 f32 CrowdRenderer::overrideAt(const GpuMember& m, f32 t, u32& clip, f32& clipSeconds) const {
   clip = (u32)m.anim.x;
@@ -690,7 +690,7 @@ void CrowdRenderer::drawRaster(CommandList& cmd, BindGroupHandle frameGroup, u32
                  vec4((f32)range.first, (f32)modelVertexOffset_[mi], (f32)modelVertexCount_[mi], 0)};
       u32 offset = r_.pushUniform(&d, sizeof(d));
       cmd.setBindGroup(1, rasterGroup_, {&offset, 1});
-      // No vertex buffer: vertex v of draw = person v / count, corner v % count (crowd.slang).
+      // No vertex buffer: vertex v of draw = person v / count, corner v % count (crowd.hlsl).
       cmd.draw(range.second * modelVertexCount_[mi]);
     }
   }

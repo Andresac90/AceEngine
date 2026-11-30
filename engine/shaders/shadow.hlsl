@@ -1,7 +1,7 @@
 // Shadow-map pass: renders the scene from the sun and stores light-space depth
 // in a color target (R32F), so the scene shader can read it with a plain Load.
 // Texture alpha cuts holes, so sprites cast the shadow of their drawing.
-#include "common.slangh"
+#include "common.hlsli"
 
 [[vk::binding(0, 0)]] ConstantBuffer<FrameData> frame : register(b0, space0);
 [[vk::binding(0, 1)]] ConstantBuffer<DrawData> draw : register(b0, space1);

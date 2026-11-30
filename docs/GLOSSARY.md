@@ -33,16 +33,16 @@ Contents:
 | Linear light | Color values proportional to real light energy. Lighting math (adding and multiplying light) is only correct in linear space. *All shading in AceEngine is linear; `toLinear` and `linearToSrgb` convert.* |
 | Gamma | The curve that converts between linear and sRGB (roughly a power of 2.2). |
 | HDR (high dynamic range) | Color values allowed to go above 1.0 (brighter than white) during rendering. *Scene targets are RGBA16F, 16-bit floats.* |
-| Tone mapping | Squeezing HDR values back into the 0..1 range a screen can show. *`present.slang`: exposure, then a gentle shoulder.* |
+| Tone mapping | Squeezing HDR values back into the 0..1 range a screen can show. *`present.hlsl`: exposure, then a gentle shoulder.* |
 | Exposure | A brightness multiplier applied before tone mapping. *Render Setting `exposure`.* |
 | Palette | A fixed, small set of allowed colors. *A palette image, up to 64 colors.* |
-| Palette snap (quantization) | Replacing every color with the nearest palette color. *Last step of `present.slang` and `probe_post.slang`.* |
+| Palette snap (quantization) | Replacing every color with the nearest palette color. *Last step of `present.hlsl` and `probe_post.hlsl`.* |
 | Ramp | One row of the palette image: hand-picked colors from dark to light for one material (grass, stone...). |
-| Ramp shading | Lighting by moving along a ramp (lighter or darker hand-picked color) instead of multiplying the color by a brightness. This is how pixel artists shade by hand. *`rampShading`, `rampShade()` in `common.slangh`.* |
+| Ramp shading | Lighting by moving along a ramp (lighter or darker hand-picked color) instead of multiplying the color by a brightness. This is how pixel artists shade by hand. *`rampShading`, `rampShade()` in `common.hlsli`.* |
 | Dithering | Mixing two colors in a pattern of dots so the eye sees an in-between color. |
-| Bayer matrix / ordered dithering | A fixed 4x4 pattern of thresholds used for dithering, giving the regular checkerboard look of classic pixel art. *`bayer4()` in `common.slangh`.* |
+| Bayer matrix / ordered dithering | A fixed 4x4 pattern of thresholds used for dithering, giving the regular checkerboard look of classic pixel art. *`bayer4()` in `common.hlsli`.* |
 | Toon bands | Light reduced to a few flat steps instead of a smooth gradient (cartoon look). *`toonBands`.* |
-| Outline | A dark line drawn where depth jumps (an object's silhouette). *`present.slang` and `probe_post.slang`.* |
+| Outline | A dark line drawn where depth jumps (an object's silhouette). *`present.hlsl` and `probe_post.hlsl`.* |
 
 ## 2. 3D basics
 
@@ -129,8 +129,8 @@ Contents:
 | Vertex shader | Runs once per vertex; places it on screen. *`vsMain`.* |
 | Fragment (pixel) shader | Runs once per covered pixel; computes its color. *`fsMain`.* |
 | Fullscreen pass | Drawing one triangle that covers the screen, so a fragment shader runs once per pixel (image processing, path tracing). |
-| Slang | The shader language AceEngine is written in; one source compiles to every API. |
-| HLSL | Microsoft's shader language; Slang's syntax is close to it. |
+| Slang | The shader compiler AceEngine uses (slangc). It reads HLSL and writes SPIR-V and DXIL. |
+| HLSL | Microsoft's shader language, the one AceEngine's shaders are written in (`engine/shaders/*.hlsl`). |
 | SPIR-V | Vulkan's compiled shader format. *`.spv` files.* |
 | DXIL | D3D12's compiled shader format. *`.dxil` files, built on Windows.* |
 | MSL | Metal Shading Language. |
@@ -185,7 +185,7 @@ Contents:
 | Traversal (front to back) | Walking the BVH for a ray; visiting the nearer child first lets the search stop early. |
 | BLAS / TLAS | Two-level BVH: one bottom-level tree per mesh, one top-level tree over the objects. Moving an object only rebuilds the small top tree. *On the roadmap.* |
 | Hardware ray tracing | GPUs with dedicated ray-tracing units (Metal, Vulkan, DXR). *Not used yet; AceEngine's tracer is software.* |
-| Denoiser | A filter that removes path-tracing noise. *`pt_denoise.slang`.* |
+| Denoiser | A filter that removes path-tracing noise. *`pt_denoise.hlsl`.* |
 | À-trous filter | A blur applied several times with growing gaps between taps (1, 2, 4), cheap for wide blurs. |
 | Edge-stopping | Not blurring across edges, detected from differences in normal, depth or brightness. |
 | Demodulation | Dividing out the surface color before denoising the light alone, then multiplying it back, so textures stay sharp. |
@@ -217,7 +217,7 @@ Contents:
 | Floating point rounding | Computers store decimals with limited precision, so most results are slightly rounded; different compilers can round in different places. |
 | Last bits | The least significant digits of a floating-point number, where rounding differences show up. |
 | Threshold / hard decision | A `floor`, `step`, comparison or palette choice: tiny input differences near the threshold flip the output completely. |
-| Float hash vs integer hash | A hash makes random-looking numbers from an input. Float hashes inherit rounding differences; integer hashes (like **PCG**) give identical bits on every GPU. *`pcgHash` in `common.slangh`.* |
+| Float hash vs integer hash | A hash makes random-looking numbers from an input. Float hashes inherit rounding differences; integer hashes (like **PCG**) give identical bits on every GPU. *`pcgHash` in `common.hlsli`.* |
 | Depth tie-break | A small fixed depth offset that decides which of two overlapping surfaces wins, instead of leaving it to rounding. |
 | Pixel diff | Comparing two images pixel by pixel and counting the differences. *How backends are compared, with `--fixed-dt`.* |
 | Fixed timestep | Advancing time by exactly the same amount each frame, so animated scenes can be compared. *`--fixed-dt`.* |
@@ -253,7 +253,7 @@ Contents:
 | Refit | Updating a BVH's boxes bottom-up without changing its tree; far cheaper than a rebuild. *`CrowdRenderer::refitStatic`.* |
 | Crossfade / nlerp | Blending two poses by weight; nlerp = linear blend of quaternions, then normalize. |
 | Stepped animation | Clip frames are held, not interpolated (12 fps), as pixel-art animation does; it also makes per-frame boxes exact. |
-| Vertex pulling | A vertex shader that reads its vertex from a buffer by index instead of from a vertex buffer binding. *`crowd.slang`.* |
+| Vertex pulling | A vertex shader that reads its vertex from a buffer by index instead of from a vertex buffer binding. *`crowd.hlsl`.* |
 | Proxy | Simplified geometry for some rays: the crowd's shadow and bounce rays hit bone boxes instead of triangles. |
 | Temporal reprojection | Reusing last frame's result for a pixel by finding where its surface was on screen last frame. |
 | Disocclusion | A surface that was hidden last frame and is visible now: it has no history; detected by comparing depth and normal. |

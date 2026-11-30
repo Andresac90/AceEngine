@@ -237,7 +237,7 @@ static void testCopyPaste() {
   CHECK(s.pasteEntities(nlohmann::json::parse("[1, 2]")).empty()); // foreign clipboard text is ignored
 }
 
-// Capture (glm::lookAt + 90 degree projection) and splatting (texel_splat.slang:
+// Capture (glm::lookAt + 90 degree projection) and splatting (texel_splat.hlsl:
 // p = origin + (F + R*cx + U*cy) * d) must agree on where every texel is.
 static void testTexelSplatGeometry() {
   vec3 origin(4, 2, -4);
@@ -250,7 +250,7 @@ static void testTexelSplatGeometry() {
     vec4 clip = proj * view * vec4(p, 1.0f);
     vec2 ndc = vec2(clip) / clip.w;
     CHECK(fabsf(ndc.x) < 1.0f && fabsf(ndc.y) < 1.0f);
-    f32 d = -(view * vec4(p, 1.0f)).z; // what mesh.slang stores as depth
+    f32 d = -(view * vec4(p, 1.0f)).z; // what mesh.hlsl stores as depth
     vec3 rebuilt = origin + (face.forward + face.right * ndc.x + face.up * ndc.y) * d;
     CHECK(glm::distance(rebuilt, p) < 1e-3f);
   }
@@ -361,7 +361,7 @@ static void testCrowd() {
       f32 w = a == b ? 0.0f : rnd();
       for (const auto& part : model.parts) {
         quat qa = fa[part.bone].q, qb = glm::dot(qa, fb[part.bone].q) < 0.0f ? -fb[part.bone].q : fb[part.bone].q;
-        quat q = glm::normalize(qa * (1.0f - w) + qb * w); // as crowd.slangh blends
+        quat q = glm::normalize(qa * (1.0f - w) + qb * w); // as crowd.hlsli blends
         vec3 t = glm::mix(fa[part.bone].t, fb[part.bone].t, w);
         const Aabb& box = model.pairPartBounds[(a * clips + b) * CR::kBones + part.bone];
         const Aabb& person = model.pairBounds[a * clips + b];

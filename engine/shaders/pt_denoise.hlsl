@@ -3,7 +3,7 @@
 // down across changes of surface orientation, depth and brightness. Run with
 // steps 1, 2, 4 for a wide, cheap blur that still stops at edges and shadow
 // lines. Only light is smoothed: textures are applied afterwards (pt_compose).
-#include "common.slangh"
+#include "common.hlsli"
 
 struct DenoiseData {
   float4 rect;   // region of the texture to filter (a cube face, or the whole image): x, y, width, height

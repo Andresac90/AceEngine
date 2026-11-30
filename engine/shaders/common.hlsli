@@ -32,10 +32,11 @@ float bayer4(int2 p) {
 
 // Exact sRGB encoding: the palette lookup needs exact round trips, or close
 // colors (light stone vs pale sky) get confused.
-float3 linearToSrgb(float3 c) {
+float linearToSrgb(float c) {
   c = saturate(c);
-  return select(c <= 0.0031308, c * 12.92, 1.055 * pow(c, 1.0 / 2.4) - 0.055);
+  return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
 }
+float3 linearToSrgb(float3 c) { return float3(linearToSrgb(c.r), linearToSrgb(c.g), linearToSrgb(c.b)); }
 
 // Ramp shading: find the palette entry nearest to the surface color, then move
 // along its row: towards the darker (usually cooler) end as light falls off,

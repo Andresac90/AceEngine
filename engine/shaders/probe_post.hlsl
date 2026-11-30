@@ -1,7 +1,7 @@
 // Per captured texel of a probe atlas (six n x n faces side by side): outlines,
 // tone mapping and palette snapping. Dithering is indexed by the texel, so the
 // dither pattern sits on the world's pixels instead of the screen's.
-#include "common.slangh"
+#include "common.hlsli"
 
 struct PostData {
   float4 info; // x: face size, y: outline strength, z: highlight strength, w: outlines on
@@ -28,7 +28,7 @@ VsOut vsMain(uint id : SV_VertexID) {
 
 float3 tonemap(float3 c) {
   c *= data.tone.x;
-  return c / (1.0 + max(c.r, max(c.g, c.b)) * 0.25); // same curve as present.slang
+  return c / (1.0 + max(c.r, max(c.g, c.b)) * 0.25); // same curve as present.hlsl
 }
 
 float4 fsMain(VsOut i) : SV_Target0 {

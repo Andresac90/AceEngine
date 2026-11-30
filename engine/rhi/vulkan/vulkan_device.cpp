@@ -785,7 +785,7 @@ private:
     ACE_ASSERT(supported.independentBlend, "this GPU lacks independentBlend, which the renderer requires");
     enabled.independentBlend = VK_TRUE;
 
-    // Slang's SV_VertexID lowering (fullscreen-triangle shaders) uses SPIR-V DrawParameters.
+    // slangc's SV_VertexID lowering (fullscreen-triangle shaders) uses SPIR-V DrawParameters.
     VkPhysicalDeviceShaderDrawParametersFeatures drawParams{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES};
     VkPhysicalDeviceFeatures2 features2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     features2.pNext = &drawParams;

@@ -51,6 +51,6 @@ if(ACE_RHI_D3D12)
 endif()
 
 # Compiled shaders live in ace_data/shaders next to the executables.
-file(GLOB ACE_SHADERS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.slang)
+file(GLOB ACE_SHADERS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.hlsl)
 ace_compile_shaders(ace_shaders ${ACE_DATA_DIR}/shaders ${ACE_SHADERS})
 add_dependencies(ace_engine ace_shaders)

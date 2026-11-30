@@ -8,7 +8,7 @@
 //    lighting"), so shading edges follow the texture's pixel grid;
 //  - light is quantized into a few bands, with ordered dithering between bands
 //    that is anchored to the texture's texels.
-#include "common.slangh"
+#include "common.hlsli"
 
 [[vk::binding(0, 0)]] ConstantBuffer<FrameData> frame : register(b0, space0);
 [[vk::binding(1, 0)]] Texture2D shadowMap : register(t1, space0); // r: light-space depth of the nearest occluder

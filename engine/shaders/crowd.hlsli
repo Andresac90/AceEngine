@@ -1,5 +1,5 @@
-// Crowd animation, shared by the raster crowd pass (crowd.slang) and the path
-// tracer (pathtrace.slang), so both show exactly the same pose. Must match
+// Crowd animation, shared by the raster crowd pass (crowd.hlsl) and the path
+// tracer (pathtrace.hlsl), so both show exactly the same pose. Must match
 // render/crowd.h.
 //
 // A person is a set of rigid parts, one per bone, stored in rest pose. A clip

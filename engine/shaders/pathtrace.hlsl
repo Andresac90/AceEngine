@@ -3,12 +3,12 @@
 // keep the ray count tiny. Output matches the raster pass: linear HDR color in
 // target 0 (alpha = accumulation blend weight) and normal/depth in target 1.
 //
-// It follows the same pixel-art rules as mesh.slang: unfiltered textures (from
+// It follows the same pixel-art rules as mesh.hlsl: unfiltered textures (from
 // one atlas), optional world-space texel mapping, cutout sprites, and lighting
 // gathered at the texel centre with a per-texel random seed, so soft shadows
 // and bounce light land on the texture's pixel grid instead of the screen's.
-#include "common.slangh"
-#include "crowd.slangh"
+#include "common.hlsli"
+#include "crowd.hlsli"
 
 struct TraceData {
   float4x4 invViewProj;
@@ -54,7 +54,9 @@ struct CrowdTri {
   float4 v0, e1, e2; // rest space; v0.w: color code (crowdColor)
   float4 n0, n1, n2;
 };
-[[vk::binding(0, 1)]] ConstantBuffer<CrowdData> crowd : register(b0, space1);
+// A cbuffer holding the struct (not ConstantBuffer<CrowdData>), so `crowd` is a plain
+// struct value that can be passed to the crowd.hlsli functions.
+[[vk::binding(0, 1)]] cbuffer CrowdConstants : register(b0, space1) { CrowdData crowd; };
 [[vk::binding(1, 1)]] StructuredBuffer<BvhNode> crowdNodes : register(t1, space1);
 [[vk::binding(2, 1)]] StructuredBuffer<CrowdMember> crowdMembers : register(t2, space1);
 [[vk::binding(3, 1)]] StructuredBuffer<float4> crowdTable : register(t3, space1);
@@ -81,8 +83,8 @@ struct VsOut {
   float2 uv : TEXCOORD0;
 };
 // Light and surface are kept apart so the light can be denoised without
-// blurring textures (pt_denoise.slang), and palette ramps are chosen from the
-// denoised light (pt_compose.slang).
+// blurring textures (pt_denoise.hlsl), and palette ramps are chosen from the
+// denoised light (pt_compose.hlsl).
 struct FsOut {
   float4 color : SV_Target0;       // rgb: light arriving at the surface (averaged over frames), a: frames averaged
   float4 normalDepth : SV_Target1;
@@ -107,7 +109,7 @@ float rand(inout uint state) { return float(pcg(state) >> 8) * (1.0 / 16777216.0
 int flagsOf(Triangle t) { return int(t.uv2Flags.z); }
 float3 faceNormal(Triangle t) { return normalize(cross(t.e1.xyz, t.e2.xyz)); }
 
-// Integer texel coordinate of a point on the triangle (same mapping as mesh.slang).
+// Integer texel coordinate of a point on the triangle (same mapping as mesh.hlsl).
 float2 texelAt(Triangle t, float3 pos, float u, float v) {
   if ((flagsOf(t) & 1) != 0) {
     float3 a = abs(faceNormal(t));
@@ -119,7 +121,7 @@ float2 texelAt(Triangle t, float3 pos, float u, float v) {
 }
 
 // Linear surface color at barycentrics (u, v): the material color times the
-// interpolated vertex colors, as mesh.slang does (vertex colors are sRGB).
+// interpolated vertex colors, as mesh.hlsl does (vertex colors are sRGB).
 float3 surfaceColor(Triangle t, float u, float v) {
   float3 c[3];
   float packed[3] = {t.v0.w, t.e1.w, t.e2.w};
@@ -200,7 +202,7 @@ bool tracePart(uint root, float3 origin, float3 dir, bool anyHit, inout Hit hit,
 }
 
 // One person: into character space (yaw, scale), then per bone into rest space
-// with the inverse of that bone's pose, evaluated now (crowd.slangh).
+// with the inverse of that bone's pose, evaluated now (crowd.hlsli).
 // Table index of a bone's box in character space, valid for the pose shown
 // now: a held frame has its own exact box; a crossfade uses the pair's box.
 uint crowdBoneBox(CrowdAnim anim, uint bone) {

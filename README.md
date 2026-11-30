@@ -6,7 +6,7 @@ to the world, not the screen**, with palette-ramp shading, outlines and an
 optional **path tracer** that keeps the same hard pixel grid.
 
 Three hand-written graphics backends (**Metal, Vulkan, D3D12**) sit behind one
-small RHI, with **Slang** as the only shader language. Gameplay is written in
+small RHI, with shaders written in plain **HLSL** (compiled by slangc). Gameplay is written in
 **Lua**, and the engine itself in C++20.
 
 ![The village sample, world pixels on, with palette-ramp shading and pixel-art sprites](docs/images/village.png)
@@ -134,7 +134,7 @@ ctest --test-dir build
 ```
 
 The first configure downloads the pinned dependencies and the Slang compiler
-into `build/` (Slang is reused from `~/.cache/ace/slang` if present).
+(slangc, which compiles the HLSL shaders) into `build/` (it is reused from `~/.cache/ace/slang` if present).
 
 ## Run
 
@@ -257,7 +257,7 @@ so do `tools/export_macos.sh` and `tools/export_ios.sh`.
 ```
 engine/rhi       GPU interface + Metal, Vulkan and D3D12 backends
 engine/render    renderer: raster and path-traced scene passes, world pixels, present pass
-engine/shaders   Slang shaders
+engine/shaders   HLSL shaders (*.hlsl entry files, *.hlsli shared code)
 engine/scene     entities, components, reflection, serialization
 engine/script    Lua bindings
 engine/assets    meshes and textures
@@ -271,7 +271,7 @@ tools/           export scripts, editor autotest, measurement and art scripts
 
 Dependencies, all pinned in `cmake/Deps.cmake`: SDL3, GLM, EnTT, nlohmann/json,
 stb, cgltf, Lua 5.4, SPIRV-Cross (Metal), Dear ImGui and ImGuizmo (editor), and
-Slang (shader compiler). The editor's fonts, Karla and Cousine, ship with
+Slang (slangc, the HLSL shader compiler). The editor's fonts, Karla and Cousine, ship with
 Dear ImGui.
 
 ## How it was built

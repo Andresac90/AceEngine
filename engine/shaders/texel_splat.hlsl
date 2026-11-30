@@ -7,7 +7,7 @@
 // Neighbouring texels of one flat surface therefore share exact corners and
 // tile without cracks. Seen edge-on, the corners are pulled in towards the
 // texel (on the surface) so squares never turn into long spikes.
-#include "common.slangh"
+#include "common.hlsli"
 
 struct SplatData {
   float4x4 viewProj;

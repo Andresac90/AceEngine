@@ -2,9 +2,9 @@
 //
 // Pipeline (both scene modes feed the same present pass):
 //   scene pass  -> color (linear HDR) + normal/depth, at low or full resolution
-//                  * raster:      toon-shaded meshes and sprites   (mesh.slang)
-//                  * path traced: software BVH in a fragment shader (pathtrace.slang)
-//   present pass -> sky, outlines, tone map, hard-pixel upscale    (present.slang)
+//                  * raster:      toon-shaded meshes and sprites   (mesh.hlsl)
+//                  * path traced: software BVH in a fragment shader (pathtrace.hlsl)
+//   present pass -> sky, outlines, tone map, hard-pixel upscale    (present.hlsl)
 #pragma once
 #include "assets/assets.h"
 #include "rhi/rhi.h"
@@ -42,7 +42,7 @@ class PathTracer;
 class TexelSplatter;
 class CrowdRenderer;
 
-// Sky, sun, clouds and haze for the shaders (common.slangh, struct Atmosphere).
+// Sky, sun, clouds and haze for the shaders (common.hlsli, struct Atmosphere).
 struct Atmosphere {
   vec4 skyTop, skyBottom, sunDir, sunColor, fog, clouds;
 };

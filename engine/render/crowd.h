@@ -13,7 +13,7 @@
 //    inverse of that bone's current rigid transform. A rigid (affine) map keeps
 //    rays straight, so the static rest-pose BVH answers the query exactly.
 //  - The pose is evaluated *in the shader* from the time and the person's
-//    parameters (crowd.slangh), so nothing is uploaded per frame.
+//    parameters (crowd.hlsli), so nothing is uploaded per frame.
 //  - The top level (one leaf per seated person) is built once over boxes that
 //    hold every frame of each person's idle clip. While a team event or the
 //    wave runs, it is refit (same tree, new boxes) every frame to the pose
@@ -22,7 +22,7 @@
 //    live in a second, tiny top level rebuilt each frame.
 //  - Shadow and bounce rays see each bone as its box (a proxy); camera rays
 //    and reflections see the triangles.
-// The same data drives the raster pass (crowd.slang) by vertex pulling.
+// The same data drives the raster pass (crowd.hlsl) by vertex pulling.
 // Design, measurements and the problems met: docs/RENDERING.md section 8b.
 #pragma once
 #include "render/renderer.h"
@@ -31,7 +31,7 @@ namespace ace {
 
 class CrowdRenderer {
 public:
-  static constexpr u32 kBones = 9;      // must match kCrowdBones in crowd.slangh
+  static constexpr u32 kBones = 9;      // must match kCrowdBones in crowd.hlsli
   static constexpr u32 kMaxActors = 64; // CrowdActor entities drawn per frame
 
   struct Node { // same layout as PathTracer::Node / BvhNode in the shaders
@@ -45,7 +45,7 @@ public:
   // child and item indices are relative (callers add their own offsets).
   static void buildBoxBvh(const std::vector<Aabb>& boxes, std::vector<u32>& order, std::vector<Node>& nodes, u32 maxLeaf);
 
-  struct GpuMember { // CrowdMember in crowd.slangh
+  struct GpuMember { // CrowdMember in crowd.hlsli
     vec4 posScale, facing, anim;
     u32 colors[4];
   };
@@ -94,7 +94,7 @@ public:
 
   // Draws every person into the current raster pass (group 0 = the frame group).
   void drawRaster(rhi::CommandList& cmd, rhi::BindGroupHandle frameGroup, u32 frameOffset, bool capture);
-  // Path tracing: bind group 1 of pathtrace.slang (empty but valid without a crowd).
+  // Path tracing: bind group 1 of pathtrace.hlsl (empty but valid without a crowd).
   rhi::BindGroupLayoutHandle traceLayout() const { return traceLayout_; }
   void bindTrace(rhi::CommandList& cmd);
 
@@ -103,7 +103,7 @@ private:
   // Refits the seated top level: busy = to the clips each person shows right
   // now (every frame while an event or the wave runs), else to the idle clips.
   void refitStatic(bool busy);
-  // Mirror of crowdAnim (crowd.slangh): override clip, its local time and weight.
+  // Mirror of crowdAnim (crowd.hlsli): override clip, its local time and weight.
   f32 overrideAt(const GpuMember& m, f32 seconds, u32& clip, f32& clipSeconds) const;
   u32 frameAt(u32 clip, u32 frames, f32 seconds) const; // mirror of crowdFrame
   void createGroups();

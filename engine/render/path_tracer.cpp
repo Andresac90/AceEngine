@@ -24,7 +24,7 @@ constexpr u32 kMovingHistoryFrames = 6; // after a scene change, every pixel kee
 constexpr u32 kMaxAccumulatedFrames = 512; // RGBA16F stops gaining precision beyond this
 // While a crowd animates: still pixels average at most this many frames (bounce
 // light and shadows from people change slowly), pixels a moving person may
-// cover keep this many (pathtrace.slang, the end of fsMain).
+// cover keep this many (pathtrace.hlsl, the end of fsMain).
 constexpr f32 kCrowdStillHistory = 32.0f, kCrowdMovingHistory = 4.0f, kCrowdReflectedHistory = 8.0f; // poses hold 5 frames at 60 fps (12 fps clips)
 
 u64 hashBytes(u64 h, const void* data, size_t size) { // FNV-1a
@@ -451,7 +451,7 @@ void PathTracer::render(CommandList& cmd, Scene& scene, Assets& assets, const ma
     rebuild(scene, assets, cameraRight, cameraPosition);
     // Moving objects: keep a short history instead of restarting, trading a
     // little ghosting for far less noise. Every pixel's frame count is cut
-    // once (pathtrace.slang reads `clamp`).
+    // once (pathtrace.hlsl reads `clamp`).
     // shortcut: no per-object motion vectors; a moved mesh ghosts for a few frames.
     for (auto& [slot, h] : history_) {
       h.frame = std::min(h.frame, kMovingHistoryFrames);

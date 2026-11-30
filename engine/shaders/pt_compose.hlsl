@@ -1,7 +1,7 @@
 // Final path-traced color: surface color x (denoised) light, or, with ramp
 // shading, the palette ramp color picked from the amount of light; plus the
 // light the surface gives off itself.
-#include "common.slangh"
+#include "common.hlsli"
 
 struct ComposeData {
   float4 rect; // unused by the shader (the viewport limits the pass); kept for symmetry

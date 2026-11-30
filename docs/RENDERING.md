@@ -51,7 +51,7 @@ Identical on every backend:
   or float. Colors stored in scenes and shown in the editor are sRGB and
   converted with `toLinear` on the CPU. Textures are sRGB-typed, so shader
   loads return linear values.
-- Uniform structs mirrored between C++ and Slang contain only `mat4`/`vec4`
+- Uniform structs mirrored between C++ and HLSL contain only `mat4`/`vec4`
   members, so std140/HLSL packing rules cannot disagree.
 
 ## 3. RHI and backends
@@ -106,9 +106,20 @@ discrete GPU); texture uploads are synchronous.
 
 ## 4. Shaders
 
-Slang is the single source language (`engine/shaders/*.slang`, shared code in
-`common.slangh`). `cmake/Shaders.cmake` compiles each file's `vsMain` and
-`fsMain` to SPIR-V, plus DXIL on Windows, into `ace_data/shaders/`.
+HLSL is the single source language (`engine/shaders/*.hlsl`, shared code in
+`*.hlsli`). The files use only standard HLSL, nothing Slang-specific, and also
+pass glslang's HLSL front end (`glslangValidator -D -V -e fsMain -S frag f.hlsl`),
+a quick check that nothing else crept in. `cmake/Shaders.cmake` compiles each
+file's `vsMain` and `fsMain` with slangc (Microsoft's DXC has no macOS arm64
+release) to SPIR-V, plus DXIL on Windows, into `ace_data/shaders/`. Moving from
+`.slang` to `.hlsl` left every scene's screenshot pixel-identical on Metal and
+Vulkan.
+
+Two HLSL rules the shaders follow so any compiler accepts them: no `select()`
+(an HLSL 2021 addition; `linearToSrgb` does one channel at a time instead), and
+a constant buffer whose contents are passed to functions is declared as
+`cbuffer X { Struct name; }` (`pathtrace.hlsl`, `crowd`), because older front
+ends will not pass a `ConstantBuffer<T>` where a `T` is expected.
 
 Every resource carries both binding schemes, so one source serves all APIs:
 
@@ -125,7 +136,7 @@ still compiles and works on Metal and Vulkan but binds the wrong slot on D3D12.
 Metal converts SPIR-V to MSL when a pipeline is created, because only then are
 the bind-group layouts known; it assigns flat Metal indices by walking groups
 and bindings in order (vertex buffer in slot 30). iOS needs SPIRV-Cross's
-`ios_support_base_vertex_instance` because Slang lowers `SV_VertexID` with
+`ios_support_base_vertex_instance` because slangc lowers `SV_VertexID` with
 draw parameters (Vulkan requires the `shaderDrawParameters` feature for the
 same reason).
 
@@ -133,22 +144,22 @@ same reason).
 
 ```
 scene pass    -> color RGBA16F (linear HDR) + normalDepth RGBA16F (world normal, view depth)
-                 raster:      shadow.slang (sun shadow map) + mesh.slang
-                 path traced: pathtrace.slang (reprojects last frame) -> pt_copy.slang
-                              (keeps normal/depth) -> pt_denoise.slang x3 -> pt_compose.slang
-                 crowds:      crowd.slang (raster) / traced inside pathtrace.slang (section 8b)
+                 raster:      shadow.hlsl (sun shadow map) + mesh.hlsl
+                 path traced: pathtrace.hlsl (reprojects last frame) -> pt_copy.hlsl
+                              (keeps normal/depth) -> pt_denoise.hlsl x3 -> pt_compose.hlsl
+                 crowds:      crowd.hlsl (raster) / traced inside pathtrace.hlsl (section 8b)
 world pixels  -> instead of the plain scene pass, for perspective cameras:
-                 capture probes (raster or path traced) -> probe_post.slang ->
-                 texel_splat.slang squares -> sprites drawn directly
-present pass  -> present.slang: sky, haze, outlines, tone map, palette snap,
-                 integer upscale; then screen text (imgui.slang, pixel font)
+                 capture probes (raster or path traced) -> probe_post.hlsl ->
+                 texel_splat.hlsl squares -> sprites drawn directly
+present pass  -> present.hlsl: sky, haze, outlines, tone map, palette snap,
+                 integer upscale; then screen text (imgui.hlsl, pixel font)
 editor        -> Dear ImGui drawn through the same RHI (editor/imgui_rhi.cpp)
 ```
 
 `normalDepth.w` > 9000 marks sky. The renderer picks the scene pass from the
 scene's Render Settings each frame, so modes can be switched live in the editor.
 
-## 6. Raster path (`mesh.slang`, `shadow.slang`)
+## 6. Raster path (`mesh.hlsl`, `shadow.hlsl`)
 
 - **World-space texel mapping** (`worldTexels`): UVs are projected from world
   position along the dominant normal axis at `texelsPerUnit`, so every object
@@ -173,7 +184,7 @@ scene's Render Settings each frame, so modes can be switched live in the editor.
   snapped to whole texels, rendered one texel larger, and the present pass
   scrolls by the sub-texel remainder, which removes crawl when panning.
 
-## 7. World pixels (texel splatting) (`texel_splat.*`, `probe_post.slang`)
+## 7. World pixels (texel splatting) (`texel_splat.*`, `probe_post.hlsl`)
 
 Screen pixels crawl over surfaces when a perspective camera moves. World
 pixels (after Ebert, arXiv 2603.14587) make each pixel a small object in the
@@ -188,10 +199,10 @@ world instead:
    a cell, the previous grid probe is kept and crossfaded out over 0.35 s
    with a Bayer dissolve. Only the faces the camera can see are captured and
    drawn (`visibleFaces`, unit-tested).
-2. **Post** (`probe_post.slang`), per captured texel: distance haze, outlines
+2. **Post** (`probe_post.hlsl`), per captured texel: distance haze, outlines
    and highlights from the atlas's depth and normals, tone mapping, palette
    snap with dithering anchored to the texel, not the screen.
-3. **Splat** (`texel_splat.slang`): every texel becomes a square lying on the
+3. **Splat** (`texel_splat.hlsl`): every texel becomes a square lying on the
    captured surface's plane, drawn from the real camera with no vertex
    buffer (6 vertices per texel, empty texels collapse). Squares are 2%
    oversized to close gaps; to stop the overlap from z-fighting, each texel
@@ -227,7 +238,7 @@ legitimate change; a better test would track fixed surface points across
 frames. Older figures (19% / 10% vs 34% / 14%) came from an undocumented
 one-off measurement and are withdrawn.
 
-## 8. Path tracer (`path_tracer.*`, `pathtrace.slang`)
+## 8. Path tracer (`path_tracer.*`, `pathtrace.hlsl`)
 
 A software path tracer in a fullscreen fragment shader, so it runs on every
 backend without ray-tracing hardware or compute shaders.
@@ -278,7 +289,7 @@ or one probe face) keeps a per-pixel running average in two images used in
 turn (RGBA16F: rgb light, a = frames averaged, up to 511). Each frame the
 shader finds where its primary hit point was on screen *last* frame (last
 frame's view-projection), and continues that pixel's average if the same
-surface was there: last frame's view depth (kept by `pt_copy.slang`) within
+surface was there: last frame's view depth (kept by `pt_copy.hlsl`) within
 2% and normals within ~37 degrees (the disocclusion test); otherwise it
 starts over. So a moving camera keeps its history instead of restarting
 (before 2026-11-27 any camera change restarted it, so a panning camera
@@ -301,11 +312,11 @@ world-pixel probe seams (screen pixels showed the same) and the normals
 (the shading normal is smooth).
 
 **Denoiser.** The tracer writes light, surface color and emission to separate
-targets (demodulation). Three à-trous passes (`pt_denoise.slang`, tap
+targets (demodulation). Three à-trous passes (`pt_denoise.hlsl`, tap
 spacing 1, 2, 4) smooth only the light, with edge-stopping on normal, depth
 and brightness; the brightness tolerance is 0.4 x full light / sqrt(frames),
 so it smooths hard at first and less as the average converges.
-`pt_compose.slang` then multiplies the albedo back in (or picks the
+`pt_compose.hlsl` then multiplies the albedo back in (or picks the
 palette-ramp color) and adds emission, so textures stay sharp.
 
 Share of pixels differing from a converged image (village, still camera):
@@ -316,7 +327,7 @@ Share of pixels differing from a converged image (village, still camera):
 | 4 | 0.6% (6.2%) | 1.1% (3.1%) |
 | 16 | 0.4% (3.1%) | 0.8% (1.9%) |
 
-## 8b. Crowds (`crowd.*`, `crowd.slangh`, `crowd.slang`, `pathtrace.slang`)
+## 8b. Crowds (`crowd.*`, `crowd.hlsli`, `crowd.hlsl`, `pathtrace.hlsl`)
 
 `projects/arena` (generated by `tools/make_arena.py`) seats 18,125
 inflatable tube-man fans (7 models, 9 clips, ~580 triangles each) in an NHL
@@ -345,12 +356,12 @@ static rest-pose geometry inside animated cells):
   "inflated" segments that hide the joints (the cage papers keep continuity
   with tetrahedra instead; see limitations).
 - **Animation evaluated where it is used.** `crowdAnim` / `crowdBonePose`
-  (crowd.slangh) compute each bone's pose from the time and the person's
+  (crowd.hlsli) compute each bone's pose from the time and the person's
   own parameters: idle clip, speed, phase, plus at most one override (the
   team's event after a hashed reaction delay of up to 0.6 s, else the wave
   arriving at the person's angle around the bowl), crossfaded with nlerp.
   Clips are stepped at 12 fps (pixel-art animation holds frames), so nothing
-  is interpolated between frames. The raster pass (`crowd.slang`, vertex
+  is interpolated between frames. The raster pass (`crowd.hlsl`, vertex
   pulling, one draw per model) runs the same function, so both modes agree.
   Nothing about the pose is uploaded per frame.
 - **Pose-conservative bounds.** Per model, per pair of clips (idle a,
@@ -423,7 +434,7 @@ Problems met on the way, each found by measuring:
 | Timings that disagreed 3x; a "3x slowdown" that was then "fixed" | wall-clock runs included Metal pipeline compilation and PNG encoding; measured in the loop, the suspected change made no difference (68.7 ms both) | `--timing` measures inside the loop; every number here comes from it |
 | Forest image changed after the refactor | depth output written after snapping the hit to its texel | depth of the real hit, as before |
 
-## 9. Atmosphere (`common.slangh`: `Atmosphere`, `skyRadiance`, `applyFog`)
+## 9. Atmosphere (`common.hlsli`: `Atmosphere`, `skyRadiance`, `applyFog`)
 
 One description of the sky, shared by every pass that needs it:
 
@@ -442,7 +453,7 @@ One description of the sky, shared by every pass that needs it:
 All randomness (stars, cloud noise) uses an integer PCG hash, which gives the
 same bits on every GPU (section 11).
 
-## 10. Present pass and color pipeline (`present.slang`)
+## 10. Present pass and color pipeline (`present.hlsl`)
 
 In order, per screen pixel:
 

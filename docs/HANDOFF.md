@@ -50,7 +50,7 @@ Decisions the owner made explicitly (do not revisit without asking):
 | --- | --- |
 | Graphics layer | **Hand-written backends** behind our own RHI (not SDL_GPU, not wgpu) |
 | Languages | Engine in C++20; gameplay in **Lua** |
-| Shaders | **Slang** as the single source language |
+| Shaders | **HLSL** as the single source language (since 2026-11-29; was Slang), compiled by slangc because DXC has no macOS arm64 release |
 | Old OpenGL exercises | Removed (they are in git history before `5bbfab7`) |
 | Git | Commit locally on `main` (since 2026-11-18; `engine-v2` was merged and retired); **the owner does every push**; no AI co-author lines in commit messages; commit titles under 72 characters (GitHub Desktop cuts longer ones), details in the body |
 | `docs/notes/` | The owner's OpenGL study notes (Phong checklist, Blender UV guide). Not engine docs; keep them |
@@ -232,7 +232,7 @@ Backend status at a glance (2026-11-21):
   standing-stone circle with a campfire, and a castle on a hill that the
   player walks to and enters (`scripts/first_person.lua`: `ace.ground`,
   `ace.set_look`, `ace.move`, mouse lock). Sunset sun behind the castle, pixel
-  clouds, stars, haze (`Atmosphere` in common.slangh). ~115k triangles.
+  clouds, stars, haze (`Atmosphere` in common.hlsli). ~115k triangles.
   Verified: Metal and Vulkan images match, no validation messages; a scripted
   walk from the forest to the keep (gravity, slopes, gate, colliders).
   Cost while walking on an M1 Pro (frame time, probes re-tracing every frame):
@@ -399,11 +399,11 @@ Pitfalls already hit:
   `<name>_SOURCE_DIR` variables do not escape.
 - A freshly created render target can contain NaN. Never `LoadOp::Load` a
   target that has not been written; NaN survives blending with weight 0.
-- Slang lowers `SV_VertexID` using SPIR-V `DrawParameters`, so the Vulkan
+- slangc lowers `SV_VertexID` using SPIR-V `DrawParameters`, so the Vulkan
   backend requires `shaderDrawParameters` (asserted at startup). If an Android
   device lacks it, draw the fullscreen triangle from a vertex buffer instead.
 - Vulkan needs one "rendered" semaphore per swapchain image.
-- ImGui colors are sRGB; `imgui.slang` linearizes them because targets are sRGB.
+- ImGui colors are sRGB; `imgui.hlsl` linearizes them because targets are sRGB.
 - EnTT is pinned to 3.13.2 and ImGui to `v1.91.9b-docking`; newer majors
   change APIs used here (ImGui 1.92 changed the texture backend contract).
 - Anything that accumulates over frames in the renderer's scene targets (the
@@ -448,7 +448,7 @@ Pitfalls already hit:
   compilers; do not feed them into `floor`/`step` where exact repeatability
   across backends matters. For random-looking discrete choices, and for
   noise whose value feeds a threshold (cloud edges, palette snap), use an
-  integer hash (`pcgHash` in `common.slangh`), not a float one.
+  integer hash (`pcgHash` in `common.hlsli`), not a float one.
 - The editor captures keys through ImGui, which maps Cmd to "Ctrl" on macOS;
   injected test input must send `ImGuiMod_Super` there.
 - D3D12 root CBVs need 256-byte aligned addresses; the ring is aligned, and

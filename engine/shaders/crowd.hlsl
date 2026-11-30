@@ -1,13 +1,13 @@
 // Raster pass for crowds (render/crowd.h). One draw per character model; no
 // vertex buffer: vertex v belongs to person list[first + v / n], corner v % n
 // of the model's rest-pose triangles ("vertex pulling"). The pose is computed
-// here from the time, exactly as the path tracer computes it (crowd.slangh).
+// here from the time, exactly as the path tracer computes it (crowd.hlsli).
 //
-// Shading follows mesh.slang (bands, dithering, point lights, palette ramps),
+// Shading follows mesh.hlsl (bands, dithering, point lights, palette ramps),
 // with texel-space lighting done in the person's *rest* space, so lighting
 // pixels stay attached to the body while it bends.
-#include "common.slangh"
-#include "crowd.slangh"
+#include "common.hlsli"
+#include "crowd.hlsli"
 
 struct CrowdDraw {
   CrowdData crowd;
