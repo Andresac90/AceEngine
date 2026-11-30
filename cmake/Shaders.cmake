@@ -6,7 +6,9 @@
 # Metal transpiles it at load time, D3D12 gets DXIL (Windows).
 set(ACE_SLANG_VERSION 2026.22)
 # slangc is a host tool: when cross-compiling (iOS, Android) do not look in the target sysroot.
-find_program(SLANGC slangc HINTS $ENV{HOME}/.cache/ace/slang/bin ${CMAKE_BINARY_DIR}/_slang/bin NO_CMAKE_FIND_ROOT_PATH)
+# Only the pinned release's folders, never PATH: the Vulkan SDK puts its own,
+# different slangc on PATH (2026.17 rejects these shaders). -DSLANGC=<path> overrides.
+find_program(SLANGC slangc PATHS $ENV{HOME}/.cache/ace/slang/bin ${CMAKE_BINARY_DIR}/_slang/bin NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
 if(NOT SLANGC)
   if(CMAKE_HOST_APPLE)
     set(_slang_pkg macos-aarch64)
