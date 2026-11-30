@@ -31,6 +31,7 @@ static const uint kNoMember = 0xFFFFFFFFu;
 // Last frame's output of this target (temporal reprojection).
 [[vk::binding(0, 2)]] Texture2D prevLight : register(t0, space2);        // rgb: averaged light, a: frames averaged
 [[vk::binding(1, 2)]] Texture2D prevNormalDepth : register(t1, space2);
+[[vk::binding(2, 2)]] Texture2D prevGlow : register(t2, space2);        // rgb: emission + averaged reflection
 // What a ray looks for: pass these to trace(), combined with |.
 static const uint kRayClosestHit = 0;   // the nearest surface (camera rays, bounces, reflections)
 static const uint kRayAnyHit = 1;       // stop at the first surface found (shadow rays)
@@ -51,7 +52,11 @@ struct FsOut {
   float4 color : SV_Target0;       // rgb: light arriving at the surface (averaged over frames), a: frames averaged
   float4 normalDepth : SV_Target1;
   float4 albedo : SV_Target2;      // rgb: surface color, a: 1 = may use palette ramps (0 for sprites)
-  float4 emission : SV_Target3;    // light the surface gives off itself
+  // Glow: light the surface gives off itself, plus on mirror surfaces (ice)
+  // the reflection, averaged over frames like the light. Compose adds it after
+  // the surface color, so a reflection is neither tinted by that color nor
+  // denoised as diffuse light.
+  float4 emission : SV_Target3;
 };
 
 FullscreenVertex vsMain(uint id : SV_VertexID) { return fullscreenTriangle(id); }
@@ -511,16 +516,21 @@ uint pickLight(float r, uint count) {
 }
 
 // Light arriving at a surface point straight from the sun, the point lights
-// and one emissive triangle (next-event estimation), all shadowed. `bandIt`:
-// toon bands on the first hit, as in the raster path.
-float3 directLight(float3 pos, float3 n, bool sprite, bool bandIt, inout uint rng) {
+// and one emissive triangle (next-event estimation), all shadowed. `bandIt`
+// marks the camera's first hit: toon bands as in the raster path, and its
+// shadow rays report passing a person's box (`crowdInShadow`), since a moving
+// person's shadow there changes from frame to frame.
+float3 directLight(float3 pos, float3 n, bool sprite, bool bandIt, inout uint rng, inout bool crowdInShadow) {
   float3 radiance = 0;
+  uint shadowFlags = kRayAnyHit | (bandIt ? kRayTrackCrowd : 0u);
   float bands = float(data.toonBands);
   float3 offset = (sprite ? data.sunDirection * 0.75 : n * 1e-3);
   float ndl = sprite ? 0.8 : dot(n, data.sunDirection);
   if (ndl > 0.0) {
     Hit sh;
-    if (!trace(pos + offset, data.sunDirection, 1e30, kRayAnyHit, sh)) {
+    bool blocked = trace(pos + offset, data.sunDirection, 1e30, shadowFlags, sh);
+    crowdInShadow = crowdInShadow || sh.crossedCrowd;
+    if (!blocked) {
       float direct = ndl;
       if (bandIt && !sprite) direct = banded(ndl, bands, 0.0);
       radiance += data.sunColor * direct * kInvPi;
@@ -560,7 +570,9 @@ float3 directLight(float3 pos, float3 n, bool sprite, bool bandIt, inout uint rn
     float facing = sprite ? 0.8 : dot(n, toLamp);
     if (facing <= 0.0) continue;
     Hit lh;
-    if (trace(pos + (sprite ? toLamp * 0.75 : n * 1e-3), toLamp, max(dist - (sprite ? 0.76 : 2e-3), 1e-3), kRayAnyHit, lh)) continue;
+    bool blocked = trace(pos + (sprite ? toLamp * 0.75 : n * 1e-3), toLamp, max(dist - (sprite ? 0.76 : 2e-3), 1e-3), shadowFlags, lh);
+    crowdInShadow = crowdInShadow || lh.crossedCrowd;
+    if (blocked) continue;
     float amount = facing * fade * fade;
     if (bandIt && !sprite) amount = banded(amount, bands, 0.0);
     radiance += data.pointLights[k].color * amount * kInvPi * lampWeight;
@@ -580,13 +592,40 @@ float3 directLight(float3 pos, float3 n, bool sprite, bool bandIt, inout uint rn
     float cosLight = abs(dot(faceNormal(lt), toLight));
     if (cosSurface > 0.0 && cosLight > 0.0) {
       Hit lh;
-      if (!trace(pos + (sprite ? toLight * 0.75 : n * 1e-3), toLight, dist - (sprite ? 0.76 : 2e-3), kRayAnyHit, lh)) {
+      bool blocked = trace(pos + (sprite ? toLight * 0.75 : n * 1e-3), toLight, dist - (sprite ? 0.76 : 2e-3), shadowFlags, lh);
+      crowdInShadow = crowdInShadow || lh.crossedCrowd;
+      if (!blocked) {
         float3 glow = lt.emissive * texelColor(lt, texelAt(lt, lp, 1.0 - su, bv)).rgb;
         radiance += glow * (cosSurface * cosLight / dist2 * light.area / light.probability * kInvPi);
       }
     }
   }
   return radiance;
+}
+
+// Light leaving `surf` along the path that reached it: direct light at each
+// vertex plus a cosine-weighted continuation, `bounces` vertices long. Its
+// albedo is applied (pass white to get the light arriving). `primary`: the
+// first vertex is the camera's hit (banded, and tracks moving people's shadows).
+float3 pathRadiance(Surface surf, int bounces, bool primary, inout uint rng, inout bool crowdInShadow) {
+  float3 throughput = 1, radiance = 0;
+  for (int b = 0; b < bounces; b++) {
+    // Emission seen directly is added by the caller; light reaching other
+    // surfaces comes from sampling the emissive triangles. Counting it on
+    // bounce hits as well would double it (and brings back sparkles).
+    throughput *= surf.albedo;
+    radiance += throughput * directLight(surf.pos, surf.n, surf.sprite, primary && b == 0, rng, crowdInShadow);
+    float3 offset = (surf.sprite ? data.sunDirection * 0.75 : surf.n * 1e-3);
+    float3 next = cosineSample(surf.sprite ? data.sunDirection : surf.n, rng);
+    Hit h;
+    bool bounced = trace(surf.pos + offset, next, 1e30, kRayClosestHit | kRayCrowdProxies, h);
+    if (!bounced) {
+      radiance += throughput * skyRadiance(data.atmosphere, next, false);
+      break;
+    }
+    surf = describe(h, surf.pos + offset, next, false);
+  }
+  return min(radiance, 16.0); // firefly clamp: slightly biased, removes single-pixel sparkles
 }
 
 FsOut fsMain(FullscreenVertex i) {
@@ -609,6 +648,7 @@ FsOut fsMain(FullscreenVertex i) {
   if (!hitSomething) return o; // sky: filled in by the present pass
   bool crowdInFront = primary.crossedCrowd;   // a moving person may cover this pixel next frame
   bool crowdInReflection = false;              // set below if a moving person shows in the reflection
+  bool crowdInShadow = false;                  // set below if a moving person may shadow this point
   Surface ps = describe(primary, origin, dir, true);
   // Depth of the real hit, not of the texel centre: world-pixel splats are placed from it.
   o.normalDepth = float4(ps.n, -mul(data.view, float4(origin + dir * primary.t, 1.0)).z);
@@ -627,28 +667,12 @@ FsOut fsMain(FullscreenVertex i) {
     // Every sample restarts at the primary hit: no anti-aliasing on purpose, the
     // pixel grid must stay hard.
     Surface surf = ps;
-    surf.albedo = float3(1, 1, 1);
-    float3 throughput = 1, radiance = 0;
-    for (int b = 0; b < bounces; b++) {
-      // Emission seen directly goes to the emission output; light reaching other
-      // surfaces comes from sampling the emissive triangles. Counting it on
-      // bounce hits as well would double it (and brings back sparkles).
-      throughput *= surf.albedo;
-      radiance += throughput * directLight(surf.pos, surf.n, surf.sprite, b == 0, rng);
-      float3 offset = (surf.sprite ? data.sunDirection * 0.75 : surf.n * 1e-3);
-      float3 next = cosineSample(surf.sprite ? data.sunDirection : surf.n, rng);
-      Hit h;
-      bool bounced = trace(surf.pos + offset, next, 1e30, kRayClosestHit | kRayCrowdProxies, h);
-      if (!bounced) {
-        radiance += throughput * skyRadiance(data.atmosphere, next, false);
-        break;
-      }
-      surf = describe(h, surf.pos + offset, next, false);
-    }
-    total += min(radiance, 16.0); // firefly clamp: slightly biased, removes single-pixel sparkles
+    surf.albedo = float3(1, 1, 1); // the light arriving: compose applies the surface color after denoising
+    total += pathRadiance(surf, bounces, true, rng, crowdInShadow);
   }
   float3 diffuse = total / float(spp);
   o.color.rgb = diffuse;
+  float3 reflection = 0; // mirror reflection, already weighted by Fresnel
 
   // Reflection (ice): one ray per frame around the mirror direction, blurred
   // by `roughness` as frames accumulate. The direction comes from the camera
@@ -666,14 +690,19 @@ FsOut fsMain(FullscreenVertex i) {
     bool reflectedHit = trace(ps.pos + ps.n * 1e-3, rr, 1e30, kRayClosestHit | kRayTrackCrowd, rh); // a reflected person moves too
     crowdInReflection = rh.crossedCrowd && !crowdInFront;
     if (reflectedHit) {
+      // The reflected surface is lit by the full path (direct and bounce light),
+      // so it looks as bright in the ice as it does seen directly.
       Surface rs = describe(rh, ps.pos + ps.n * 1e-3, rr, false);
-      reflected = rs.emission + rs.albedo * directLight(rs.pos, rs.n, rs.sprite, false, rng);
+      bool notTracked = false;
+      reflected = rs.emission + pathRadiance(rs, bounces, false, rng, notTracked);
     } else {
       reflected = skyRadiance(data.atmosphere, rr, false);
     }
-    // Light is stored without the surface color (compose multiplies it back),
-    // so the reflection is divided by it here.
-    o.color.rgb = diffuse * (1.0 - fresnel) + min(reflected, 16.0) * fresnel / max(ps.albedo, 0.02);
+    // The diffuse part loses what the mirror takes. The reflection goes to the
+    // glow output, so it is neither tinted by the surface color nor blurred
+    // with the diffuse light.
+    o.color.rgb = diffuse * (1.0 - fresnel);
+    reflection = min(reflected, 16.0) * fresnel;
   }
 
   // Temporal accumulation with reprojection: find where this surface point
@@ -681,7 +710,7 @@ FsOut fsMain(FullscreenVertex i) {
   // facing: the disocclusion test), continue its average, else start over.
   float3 hitPoint = origin + dir * primary.t; // the real hit, not the texel centre
   float n = 0.0;
-  float3 history = 0;
+  float3 history = 0, glowHistory = 0;
   if (data.reuseHistory != 0) {
     float4 c = mul(data.prevViewProj, float4(hitPoint, 1.0));
     if (c.w > 1e-6) {
@@ -695,20 +724,24 @@ FsOut fsMain(FullscreenVertex i) {
           float4 prev = prevLight.Load(q);
           n = prev.a;
           history = prev.rgb;
+          glowHistory = prevGlow.Load(q).rgb;
         }
       }
     }
   }
   // How many frames to keep: the scene just changed (cut once), a crowd moves
-  // (still pixels: bounce light and shadows from people change), a moving
-  // person may cover this pixel or shows in its reflection (short, so people
-  // do not smear). The rest of the image still converges.
+  // (still pixels: bounce light from people changes), a moving person may
+  // cover this pixel, shows in its reflection or may shadow it (short, so
+  // people and their shadows do not smear). The rest of the image still converges.
   if (data.cutHistoryTo > 0.0) n = min(n, data.cutHistoryTo);
   if (data.historyStill > 0.0) n = min(n, data.historyStill);
-  if (crowdInReflection) n = min(n, data.historyReflected);
+  if (crowdInReflection || crowdInShadow) n = min(n, data.historyReflected);
   if (crowdInFront) n = min(n, data.historyMoving);
   n = min(n, data.maxHistoryFrames);
   o.color.rgb = lerp(history, o.color.rgb, 1.0 / (n + 1.0));
   o.color.a = n + 1.0;
+  // Only mirror surfaces average their glow: elsewhere emission is exact each
+  // frame, so animated screens and boards never smear.
+  if (ps.reflectivity > 0.0 && !ps.sprite) o.emission.rgb = lerp(glowHistory, ps.emission + reflection, 1.0 / (n + 1.0));
   return o;
 }

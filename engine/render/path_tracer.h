@@ -52,15 +52,16 @@ private:
   rhi::BindGroupLayoutHandle layout_;
   rhi::BindGroupHandle group_;
   rhi::PipelineHandle pipelines_[2]; // [RGBA32F normal/depth]
-  // Per traced image (screen, or a probe atlas): the accumulated light in two
-  // images used in turn (read last frame's, write this frame's: temporal
-  // reprojection), last frame's normal/depth, the surface color and glow, and
-  // two scratch images for the denoiser.
+  // Per traced image (screen, or a probe atlas): the accumulated light and the
+  // glow (emission, plus the averaged reflection on mirror surfaces), each in
+  // two images used in turn (read last frame's, write this frame's: temporal
+  // reprojection), last frame's normal/depth, the surface color, and two
+  // scratch images for the denoiser.
   struct Buffers {
     vec2 size{0.0f};
     u32 normalDepthId = 0;
-    rhi::TextureHandle light[2], prevNormalDepth, albedo, emission, scratch[2];
-    rhi::BindGroupHandle reproject[2]; // [parity]: reads light[1 - parity] and prevNormalDepth
+    rhi::TextureHandle light[2], glow[2], prevNormalDepth, albedo, scratch[2];
+    rhi::BindGroupHandle reproject[2]; // [parity]: reads light[1 - parity], prevNormalDepth, glow[1 - parity]
     rhi::BindGroupHandle denoise[2][3]; // [parity][pass input: light[parity], scratch[0], scratch[1]]
     rhi::BindGroupHandle compose[2];    // [parity]
     rhi::BindGroupHandle copyNormalDepth;

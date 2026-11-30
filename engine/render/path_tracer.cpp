@@ -40,13 +40,13 @@ PathTracer::PathTracer(Renderer& renderer) : r_(renderer) {
   p.vertexShader = r_.loadShader("pathtrace", ShaderStage::Vertex);
   p.fragmentShader = r_.loadShader("pathtrace", ShaderStage::Fragment);
   BindGroupLayoutDesc rl;
-  rl.bindings[0] = rl.bindings[1] = BindingType::Texture; // last frame's light and normal/depth
+  rl.bindings[0] = rl.bindings[1] = rl.bindings[2] = BindingType::Texture; // last frame's light, normal/depth, glow
   reprojectLayout_ = dev.createBindGroupLayout(rl);
   p.bindGroupLayouts[0] = layout_;
   p.bindGroupLayouts[1] = r_.crowd().traceLayout();
   p.bindGroupLayouts[2] = reprojectLayout_;
   p.cull = CullMode::None;
-  p.colorCount = 4; // light (rgb, a = frames averaged), normal/depth, surface color, emission
+  p.colorCount = 4; // light (rgb, a = frames averaged), normal/depth, surface color, glow (emission + reflection)
   p.colorFormats[0] = p.colorFormats[2] = p.colorFormats[3] = Format::RGBA16F;
   // No blending: the shader averages with the reprojected history itself, and
   // overwriting means nothing left in a new target (even NaN) can leak in.
@@ -107,7 +107,7 @@ void PathTracer::destroy(Buffers& b) {
     dev.destroy(b.reproject[p]);
   }
   dev.destroy(b.copyNormalDepth);
-  for (TextureHandle t : {b.light[0], b.light[1], b.prevNormalDepth, b.albedo, b.emission, b.scratch[0], b.scratch[1]}) dev.destroy(t);
+  for (TextureHandle t : {b.light[0], b.light[1], b.glow[0], b.glow[1], b.prevNormalDepth, b.albedo, b.scratch[0], b.scratch[1]}) dev.destroy(t);
   b = Buffers{};
 }
 
@@ -130,9 +130,10 @@ PathTracer::Buffers& PathTracer::buffers(const Target& target, bool denoise, Tex
     u32 w = (u32)target.textureSize.x, h = (u32)target.textureSize.y, rt = TextureUsage_RenderTarget | TextureUsage_Sampled;
     b.light[0] = dev.createTexture({w, h, Format::RGBA16F, rt, "pt light a"});
     b.light[1] = dev.createTexture({w, h, Format::RGBA16F, rt, "pt light b"});
+    b.glow[0] = dev.createTexture({w, h, Format::RGBA16F, rt, "pt glow a"});
+    b.glow[1] = dev.createTexture({w, h, Format::RGBA16F, rt, "pt glow b"});
     b.prevNormalDepth = dev.createTexture({w, h, target.capture ? Format::RGBA32F : Format::RGBA16F, rt, "pt previous normal/depth"});
     b.albedo = dev.createTexture({w, h, Format::RGBA16F, rt, "pt surface color"});
-    b.emission = dev.createTexture({w, h, Format::RGBA16F, rt, "pt emission"});
     b.scratch[0] = dev.createTexture({w, h, Format::RGBA16F, rt, "pt denoise a"});
     b.scratch[1] = dev.createTexture({w, h, Format::RGBA16F, rt, "pt denoise b"});
     for (int p = 0; p < 2; p++) {
@@ -150,6 +151,7 @@ PathTracer::Buffers& PathTracer::buffers(const Target& target, bool denoise, Tex
       rg.layout = reprojectLayout_;
       rg.entries[0].texture = b.light[1 - p];
       rg.entries[1].texture = b.prevNormalDepth;
+      rg.entries[2].texture = b.glow[1 - p];
       b.reproject[p] = dev.createBindGroup(rg);
     }
     BindGroupDesc cg;
@@ -169,7 +171,7 @@ PathTracer::Buffers& PathTracer::buffers(const Target& target, bool denoise, Tex
       g.entries[0].size = sizeof(ComposeData);
       g.entries[1].texture = inputs[input];
       g.entries[2].texture = b.albedo;
-      g.entries[3].texture = b.emission;
+      g.entries[3].texture = b.glow[p];
       g.entries[4].texture = palette;
       g.entries[5].texture = target.normalDepth;
       b.compose[p] = dev.createBindGroup(g);
@@ -593,14 +595,14 @@ void PathTracer::recordPasses(CommandList& cmd, const TraceData& d, const Target
     cmd.setScissor((i32)v.x, (i32)v.y, (u32)v.z, (u32)v.w);
   };
 
-  // 1. trace: light averaged with last frame's (reprojected), normal/depth, surface color, emission
+  // 1. trace: light averaged with last frame's (reprojected), normal/depth, surface color, glow
   RenderPassDesc pass;
   pass.name = "pathtrace";
   pass.colorCount = 4;
   pass.color[0].texture = buf.light[parity];
   pass.color[1].texture = target.normalDepth;
   pass.color[2].texture = buf.albedo;
-  pass.color[3].texture = buf.emission;
+  pass.color[3].texture = buf.glow[parity];
   // Load, never clear: a clear would wipe the whole texture, and probe atlases
   // hold six faces with separate histories. Every traced pixel is overwritten.
   for (int k = 0; k < 4; k++) pass.color[k].load = LoadOp::Load;
@@ -647,7 +649,7 @@ void PathTracer::recordPasses(CommandList& cmd, const TraceData& d, const Target
     }
   }
 
-  // 3. compose: surface color x light (or the palette ramp color), plus emission
+  // 3. compose: surface color x light (or the palette ramp color), plus glow (emission + reflection)
   ComposeData cd{d.rampShadingOn, d.rampShadowSteps, d.fullyLitLuminance};
   u32 cOffset = r_.pushUniform(&cd, sizeof(cd));
   RenderPassDesc cp;

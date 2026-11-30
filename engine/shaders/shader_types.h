@@ -191,7 +191,7 @@ struct TraceData {
   // Frames a pixel may average while a crowd moves (0 = unlimited):
   float historyStill;          // still pixels (bounce light and shadows from people change)
   float historyMoving;         // pixels a moving person may cover
-  float historyReflected;      // pixels that show a moving person in a reflection
+  float historyReflected;      // pixels that show a moving person in a reflection, or that one may shadow
   float padding2;
   PointLight pointLights[8];
   float4x4 prevViewProj;       // last frame's camera (temporal reprojection)

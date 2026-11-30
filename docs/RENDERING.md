@@ -298,7 +298,16 @@ triangles) from 269 to 109 ms per frame.
   one ray around the mirror direction, Schlick Fresnel with reflectivity as
   F0, jittered by roughness so frames average into a glossy blur. The
   direction is taken from the camera to the texel centre, so reflections are
-  made of whole texels like everything else. Raster mode has no reflections.
+  made of whole texels like everything else. The reflected surface is lit by
+  the full path (direct and bounce light, `pathRadiance`), so it is as bright
+  in the mirror as seen directly. The reflection is written to the *glow*
+  output (emission plus reflection, averaged over frames on mirror surfaces
+  only), which compose adds after the surface color: it is neither tinted by
+  that color nor blurred by the diffuse denoiser. Raster mode has no reflections.
+  Fixed 2026-11-30: the reflection used to be divided by the surface color and
+  stored with the diffuse light. The denoiser then blurred it away, and where
+  neighbouring texels differ in color (ice markings) the division turned red
+  and blue lines cyan and orange; reflected surfaces also got direct light only.
 - Continuation by **cosine-weighted** hemisphere sampling. A ray that escapes
   takes the same sky the screen shows (`skyRadiance`) without the sun disc,
   since the sun is already sampled directly. Emission is counted only when
@@ -324,6 +333,9 @@ modes draw into the same targets. With a crowd, still pixels keep at most
 32 frames and pixels a moving person may cover keep 4 (section 8b).
 The denoiser's tolerance is per pixel: 0.4 x full light / sqrt(frames this
 pixel has averaged), so newly uncovered pixels are smoothed hard.
+Pixels whose first-hit shadow rays pass a moving person keep at most 8
+frames too, so shadows follow the skaters instead of trailing behind them
+(2026-11-30; before, they kept 32 frames and smeared).
 
 **Surface color** is the material color times the vertex colors, interpolated
 at the hit like the raster path. Each corner's sRGB vertex color is stored in
