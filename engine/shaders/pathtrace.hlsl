@@ -486,8 +486,13 @@ Surface describe(Hit h, float3 origin, float3 dir, bool snap) {
   if (snap && (tri.flags & kTriTextured) != 0 && data.texelLightingOn != 0) {
     s.pos = snapToTexel(tri, s.pos, texel);
     s.seeded = true;
-    s.seed = (asuint(s.pos.x) * 73856093u) ^ (asuint(s.pos.y) * 19349663u);
-    s.seedLow = asuint(s.pos.z) * 83492791u;
+    // Integers only: the snapped position's float bits differ between GPU
+    // compilers (one coordinate comes from a division), and a one-bit change
+    // gave the texel different noise. The texel is whole numbers; the 1-unit
+    // cell tells surfaces apart, its borders shifted off round coordinates.
+    int3 cell = int3(floor(s.pos + 0.2929));
+    s.seed = (uint(int(texel.x)) * 73856093u) ^ (uint(int(texel.y)) * 19349663u);
+    s.seedLow = pcgHash(uint(cell.x) * 73856093u ^ uint(cell.y) * 19349663u ^ uint(cell.z) * 83492791u);
   }
   return s;
 }

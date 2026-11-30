@@ -72,7 +72,7 @@ Backend status at a glance (2026-11-21):
 | Metal | macOS, M1 Pro; iOS simulator | yes | yes | n/a | reference |
 | Vulkan | macOS via MoltenVK | yes | yes | 0 messages | identical to Metal (`main`, `village`, `pathtraced`); `forest` 0.005% (distant ground, not sky) |
 | Vulkan | Windows 11, RTX 5070 Ti, NVIDIA driver | yes | yes | 0 messages | reference for D3D12 |
-| D3D12 | Windows 11, RTX 5070 Ti | yes (MSVC 14.50) | yes | 0 messages (debug layer) | within 0.001-0.004% of Vulkan on the verify scenes, editor 0.02% (RENDERING.md section 11) |
+| D3D12 | Windows 11, RTX 5070 Ti | yes (MSVC 14.50) | yes | 0 messages (debug layer) | within 0.005% of Vulkan on the verify scenes, `arena` 0.05% (2026-11-30; RENDERING.md section 11) |
 
 ### Backends and platforms
 
@@ -100,15 +100,30 @@ Backend status at a glance (2026-11-21):
   passes in Git Bash. Images look right. D3D12 picks the high-performance GPU
   (`EnumAdapterByGpuPreference`; the Intel iGPU is listed first) and filters
   the "no optimized clear value" hint (clear colors are per pass).
-- **D3D12 vs Vulkan images**: within 0.001-0.004% of each other on every
-  verify scene (path traced: at most 1/255), after three fixes for
-  compiler-dependent rounding (splat depth tie-break, stars, clouds). Numbers,
-  causes and fixes: RENDERING.md section 11.
+- **D3D12 vs Vulkan images**: within 0.005% of each other on every
+  verify scene (path traced: at most 1/255), `arena` 0.05%, after four fixes
+  for compiler-dependent rounding (splat depth tie-break, stars, clouds,
+  texel-lighting seed). Numbers, causes and fixes: RENDERING.md section 11.
+- **Windows re-check after the HLSL move (2026-11-30, from `77dc216`)**:
+  fresh configure and build with no errors or warnings, 11 shaders -> 22
+  DXIL + 22 SPIR-V; `ace_tests` passes; `main`, `village`, `pathtraced`,
+  `forest`, `arena`, the scripted walk and the editor on D3D12 and Vulkan
+  with `--validation`: no messages, no VUID; `tools/autotest.sh d3d12
+  vulkan` passes (all 106 steps); View > Shaders shows HLSL and graph on
+  both backends (panel pixel-identical). Graph node text is drawn with the
+  code font scaled down and looks slightly rough (same on both backends).
+- **Fix: wrong slangc on Windows (2026-11-30).** *Symptom:* a fresh
+  configure failed to compile `mesh`/`crowd` ("ambiguous reference to 'k'"
+  for two sibling `for (int k ...)` loops in `common.hlsli`). *Cause:*
+  `find_program` also searched PATH, where the Vulkan SDK puts its own slangc
+  (2026.17, legacy HLSL loop scoping), so the pinned 2026.22 was never
+  downloaded. *Fix:* `cmake/Shaders.cmake` searches only the pinned release's
+  folders (`NO_DEFAULT_PATH`); `-DSLANGC=<path>` still overrides.
+  *Evidence:* fresh configure downloads 2026.22 and everything compiles.
+  *Open:* nothing.
 - Not checked on Windows: playing or editing by hand, AMD GPUs, the Intel
-  iGPU (D3D12 or Vulkan), Windows export, the path-tracer sky change
-  (`7c11429`), the autotest steps added on 2026-11-21 (45-86), and the
-  2026-11-24 editor redesign (D3D12 build, look, autotest steps 87-106;
-  Windows HiDPI may still scale the window blurrily, see below).
+  iGPU (D3D12 or Vulkan), Windows export; Windows HiDPI may still scale the
+  window blurrily (see below).
 - **Mac re-check after the Windows changes (2026-11-21):** Metal = Vulkan
   still pixel-identical on `main`, `village`, `pathtraced`; `forest` 0.005%;
   zero validation messages; tests and autotest pass on both.
@@ -416,6 +431,9 @@ tag (or a full commit hash for projects without release tags, as `stb` and
 `ImGuizmo` are).
 
 Pitfalls already hit:
+
+- Build tools must come from the pinned location, never PATH: the Vulkan SDK
+  ships its own slangc, a different version (`cmake/Shaders.cmake`).
 
 - `ace_fetch_sources` must stay a CMake **macro**; as a function the
   `<name>_SOURCE_DIR` variables do not escape.

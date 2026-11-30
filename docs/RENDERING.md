@@ -494,15 +494,21 @@ In order, per screen pixel:
 Images are compared pixel by pixel at a fixed timestep
 (`--fixed-dt 0.0166667`). Each backend is deterministic run to run.
 
-| Comparison | `main` | `village` | path traced | `forest` |
-| --- | --- | --- | --- | --- |
-| Metal vs Vulkan (macOS, MoltenVK) | identical | identical | identical | 0.005% (one band of distant ground) |
-| D3D12 vs Vulkan (Windows, RTX 5070 Ti) | 0.003% | 0.001% | max 1/255 | 0.004% |
+| Comparison | `main` | `village` | path traced | `forest` | `arena` |
+| --- | --- | --- | --- | --- | --- |
+| Metal vs Vulkan (macOS, MoltenVK) | identical | identical | identical | 0.005% (one band of distant ground) | not measured |
+| D3D12 vs Vulkan (Windows, RTX 5070 Ti, 2026-11-30) | identical | 0.001% | max 1/255 | 0.005% | 0.05% |
+
+The arena is path traced with palette, toon bands and texel lighting, so the
+path tracer's 1/255 differences cross palette thresholds more often: 0.05%
+(0.03% by more than 24/255), against 0.004% for the same scene rasterized.
+The editor screenshot differs only in UI text (backend name, fps counter);
+its viewport and panels are identical.
 
 Metal and MoltenVK share Apple's shader compiler, so they agree exactly.
 D3D12 and Vulkan on the same NVIDIA GPU use different compilers (DXC and
 NVIDIA's SPIR-V compiler), which round the last bits differently; any hard
-decision near a threshold can flip. Three such decisions were found and
+decision near a threshold can flip. Four such decisions were found and
 fixed:
 
 | Fix | Symptom | Cause | Change | Result |
@@ -510,6 +516,7 @@ fixed:
 | Splat depth tie-break | `village` differed on 0.4% (0% with world pixels off) | oversized, nearly coplanar splat squares: the depth test in the overlap was decided by rounding noise (z-fighting) | fixed per-texel depth offset in a 2x2 pattern along the camera ray | 0.4% -> 0.001% |
 | Stars | some stars in different cells | cells from `floor(atan2/asin)` (precision unspecified on every API) and a float hash (compilers fuse its multiply-adds differently) | cube-projected cells (one division) and an integer PCG hash | stars now ~0.001% of the forest |
 | Clouds | forest still 0.28%, all at cloud edges (found by turning stars, clouds and dither off one at a time) | cloud noise used the same float hash; the edge threshold and palette snap amplified the last bits | integer hash of the lattice point, 24 bits kept (exact in a float) | forest 0.28% -> 0.004% |
+| Texel-lighting seed | `arena` differed on 0.44% (raster 0.004%; 0.06% with texel lighting off) | path-traced texel lighting seeded each texel's random numbers from the snapped position's float bits (`asuint(pos)`); one coordinate comes from a division, so a last-bit difference gave the texel different noise | seed from the integer texel plus a hash of its 1-unit world cell (borders shifted by 0.2929 off round coordinates) | arena 0.44% -> 0.05%; other scenes unchanged |
 
 A baked star texture was considered for the star fix and rejected: it would
 still be looked up at a coordinate computed from the view direction, so it
@@ -522,7 +529,8 @@ message.
 Rules that came out of this: give overlapping coplanar geometry a fixed depth
 tie-break; never feed transcendentals (`atan2`, `asin`, `pow`, `sin`) into
 `floor`/`step` where repeatability matters; use integer hashes for randomness
-that feeds a threshold.
+that feeds a threshold, and seed them from integers, never from a float's bits
+(`asuint` of a computed value).
 
 ## 12. Performance
 
