@@ -298,9 +298,10 @@ triangles) from 269 to 109 ms per frame.
   random seed is derived from that texel, so soft shadows and bounce light land
   on the texture's pixel grid. No sub-pixel jitter: the pixel grid stays hard.
 - At each vertex: **next-event estimation** to the sun (shadow ray, Lambert
-  1/pi), to each point light (shadowed, same falloff and bands as raster;
-  with more than 4 point lights, one is picked in proportion to what it could
-  add there and divided by that probability: shadow rays are the cost), and
+  1/pi), to each point light (shadowed, same falloff and bands as raster; at
+  the camera's first hit every light is tested; at bounce vertices with more
+  than 4 lights, one is picked in proportion to what it could add there and
+  divided by that probability: shadow rays are the cost), and
   to **one emissive triangle** picked in proportion to its power (area x
   brightness, by binary search of a cumulative table) and sampled uniformly by
   area (pdf = p_pick / area). Uniform picking gave a few big flood panels next
@@ -493,6 +494,7 @@ Problems met on the way, each found by measuring:
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | 592 ms per frame | people boxes covered every clip; every ray visited many people; 8 shadow rays per vertex | pair and frame bounds, per-bone culling, proxies, light picking |
+| Grey texel-sized blotches on the ice (Windows, 2026-11-30, ice-level shot) | the first hit picked one of the 8 floods per frame; a weak flood is picked rarely, so each pick swings the texel's average, and the blotches are larger than the denoiser's filter. Not the moving-people history cap (lifting it changed nothing) | the first hit tests all 8 floods; bounces still pick one. RTX 5070 Ti, D3D12: 43.5 -> 52 ms. A golden-ratio sequence per texel cost nothing but left half the blotches |
 | Load took 14 s | the Mac `build` folder compiled C++ at -O0 (see HANDOFF pitfalls) | `FORCE` the default build type |
 | Bounds missed 1,293 / 45M posed vertices | crossfade arcs between 1/4 samples | 1/8 samples + 5 cm, checked by `testCrowd` |
 | Panning camera: one sample per frame | any camera change restarted accumulation | temporal reprojection |

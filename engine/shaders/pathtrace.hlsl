@@ -523,8 +523,9 @@ uint pickLight(float r, uint count) {
 // marks the camera's first hit: toon bands as in the raster path, shadows
 // with people's exact shapes (they are seen directly), and shadow rays that
 // report passing a person's box (`crowdInShadow`), since a moving person's
-// shadow there changes from frame to frame. At later vertices the light is
-// only bounced on, so people cast the shadows of their boxes (proxies).
+// shadow there changes from frame to frame; and every point light tested. At
+// later vertices the light is only bounced on, so people cast the shadows of
+// their boxes (proxies) and one point light is sampled.
 float3 directLight(float3 pos, float3 n, bool sprite, bool bandIt, inout uint rng, inout bool crowdInShadow) {
   float3 radiance = 0;
   uint shadowFlags = kRayAnyHit | (bandIt ? kRayTrackCrowd : kRayCrowdProxies);
@@ -541,13 +542,17 @@ float3 directLight(float3 pos, float3 n, bool sprite, bool bandIt, inout uint rn
       radiance += data.sunColor * direct * kInvPi;
     }
   }
-  // Up to 4 point lights: every one is shadow-tested. More (an arena's
-  // floods): one is picked, in proportion to how much it could add here,
-  // and divided by that probability. Shadow rays are the cost, not the lights.
+  // Point lights. At the camera's first hit every one is shadow-tested: that
+  // light is seen directly, and picking one light per frame there left
+  // texel-sized grey blotches on the arena ice (8 floods; a weak light is
+  // picked rarely, so each pick swings the texel's average). At later vertices,
+  // with more than 4 lights, one is picked in proportion to how much it could
+  // add here and divided by that probability: bounced light is averaged anyway,
+  // and shadow rays are the cost, not the lights.
   int lampCount = int(data.pointLightCount);
   int firstLamp = 0, lastLamp = lampCount;
   float lampWeight = 1.0;
-  if (lampCount > 4) {
+  if (lampCount > 4 && !bandIt) {
     float weights[8];
     float sum = 0.0;
     for (int k = 0; k < lampCount; k++) {
