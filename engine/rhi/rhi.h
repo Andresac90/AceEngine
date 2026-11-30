@@ -34,6 +34,7 @@ using ShaderHandle = Handle<struct ShaderTag>;
 using BindGroupLayoutHandle = Handle<struct BindGroupLayoutTag>;
 using BindGroupHandle = Handle<struct BindGroupTag>;
 using PipelineHandle = Handle<struct PipelineTag>;
+using AccelHandle = Handle<struct AccelTag>; // ray-tracing acceleration structure
 
 constexpr u32 kMaxBindGroups = 4;
 constexpr u32 kMaxBindings = 8; // per group
@@ -53,7 +54,8 @@ struct TextureDesc {
   const char* name = "";
 };
 
-enum BufferUsage : u32 { BufferUsage_Vertex = 1, BufferUsage_Index = 2, BufferUsage_Uniform = 4, BufferUsage_Storage = 8 };
+// AccelInput: triangles or boxes that an acceleration structure is built from.
+enum BufferUsage : u32 { BufferUsage_Vertex = 1, BufferUsage_Index = 2, BufferUsage_Uniform = 4, BufferUsage_Storage = 8, BufferUsage_AccelInput = 16 };
 
 // All buffers are CPU-writable through Device::writeBuffer. shortcut: no
 // GPU-private/staged buffers yet; revisit when large static meshes show up in profiles.
@@ -78,7 +80,8 @@ struct ShaderDesc {
   const char* name = "";
 };
 
-enum class BindingType { None, UniformBuffer, StorageBuffer, Texture, Sampler };
+// AccelerationStructure: a top level (RaytracingAccelerationStructure in HLSL).
+enum class BindingType { None, UniformBuffer, StorageBuffer, Texture, Sampler, AccelerationStructure };
 struct BindGroupLayoutDesc {
   // Index in this array == [[vk::binding(N, group)]] in the shader.
   BindingType bindings[kMaxBindings] = {};
@@ -90,6 +93,7 @@ struct BindGroupEntry {
   u64 size = 0; // bytes visible to the shader (UniformBuffer); 0 = whole buffer
   TextureHandle texture;
   SamplerHandle sampler;
+  AccelHandle accel; // AccelerationStructure (a top level)
 };
 struct BindGroupDesc {
   BindGroupLayoutHandle layout;
@@ -137,6 +141,35 @@ struct RenderPassDesc {
   const char* name = "";
 };
 
+// Hardware ray tracing through inline ray queries (DXR 1.1 RayQuery,
+// VK_KHR_ray_query). Optional: Device::supportsRayQueries() says whether this
+// device has it; without it (Metal, older GPUs) the path tracer walks its own BVH.
+//
+// A bottom level holds geometry: triangles (3 float3 corners each, 36 bytes,
+// no index buffer) or boxes ({float3 min, float3 max}, 24 bytes each; a box
+// whose min.x is NaN is skipped), read from BufferUsage_AccelInput buffers.
+// Non-opaque triangles are handed to the shader to accept or reject
+// (alpha-tested sprites); boxes always are (the shader intersects what is inside).
+// A top level holds instances of bottom levels.
+struct AccelGeometry {
+  BufferHandle buffer;
+  u64 offset = 0;  // bytes
+  u32 count = 0;   // triangles or boxes
+  bool boxes = false;
+  bool opaque = true;
+};
+struct AccelDesc {
+  AccelGeometry geometries[2]; // bottom level
+  u32 geometryCount = 0;
+  u32 maxInstances = 0;        // > 0: a top level with room for this many instances
+  const char* name = "";
+};
+struct AccelInstance {
+  AccelHandle bottom;
+  f32 transform[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}; // rows of a 3x4 object-to-world matrix
+  u32 id = 0; // InstanceID() in the shader (24 bits)
+};
+
 class CommandList {
 public:
   virtual ~CommandList() = default;
@@ -151,6 +184,10 @@ public:
   virtual void setIndexBuffer(BufferHandle buffer, bool index32 = true, u64 offset = 0) = 0;
   virtual void draw(u32 vertexCount, u32 firstVertex = 0) = 0;
   virtual void drawIndexed(u32 indexCount, u32 firstIndex = 0, i32 baseVertex = 0) = 0;
+  // (Re)builds an acceleration structure from its inputs' current contents
+  // (`instances` for a top level). Outside render passes; later passes and
+  // builds in this frame see the result. Bottom levels before the top level.
+  virtual void buildAccel(AccelHandle accel, std::span<const AccelInstance> instances = {}) { (void)accel, (void)instances; }
 };
 
 struct DeviceDesc {
@@ -158,6 +195,7 @@ struct DeviceDesc {
   SDL_Window* window = nullptr;
   bool vsync = true;
   bool validation = false;
+  bool rayQueries = true; // false: report no hardware ray tracing even where there is (software comparisons)
 };
 
 class Device {
@@ -181,6 +219,11 @@ public:
   virtual void destroy(BindGroupLayoutHandle h) = 0;
   virtual void destroy(BindGroupHandle h) = 0;
   virtual void destroy(PipelineHandle h) = 0;
+
+  // Hardware ray tracing (see AccelDesc). The defaults are a device without it.
+  virtual bool supportsRayQueries() const { return false; }
+  virtual AccelHandle createAccel(const AccelDesc& desc) { (void)desc; return {}; }
+  virtual void destroy(AccelHandle h) { (void)h; }
 
   virtual void writeBuffer(BufferHandle buffer, u64 offset, const void* data, u64 size) = 0;
   // Uploads the full image (tightly packed rows, top row first).

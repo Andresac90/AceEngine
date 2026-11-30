@@ -4,8 +4,11 @@
 //  - Shaders carry explicit registers beside every [[vk::binding(b, g)]]:
 //    register(b|t|s <b>, space<g>), so binding index == register number and
 //    group == register space. Vertex inputs use semantic ATTRIB<location>.
-//  - Uniform buffers are root CBVs and storage buffers root SRVs: binding one is
-//    just a GPU address, so dynamic offsets cost nothing.
+//  - Uniform buffers are root CBVs, storage buffers and acceleration structures
+//    root SRVs: binding one is just a GPU address, so dynamic offsets cost nothing.
+//  - Ray tracing (DXR 1.1 inline ray queries, when the GPU has them): each
+//    acceleration structure owns its result and scratch buffers; builds are
+//    recorded on the frame's command list and end with a UAV barrier.
 //  - Textures and samplers of a group live in one descriptor-table block each,
 //    written once when the bind group is created.
 //  - One root signature per pipeline, built from its bind-group layouts. Bound
@@ -160,6 +163,13 @@ struct BindGroup {
   u32 srvStart = kInvalid, srvCount = 0;
   u32 samplerStart = kInvalid, samplerCount = 0;
 };
+// An acceleration structure: the built result, the scratch memory its builds
+// use and, for a top level, an upload buffer holding the instance list.
+struct Accel {
+  AccelDesc desc;
+  ComPtr<ID3D12Resource> result, scratch, instances;
+  D3D12_RAYTRACING_INSTANCE_DESC* mappedInstances = nullptr;
+};
 struct Pipeline {
   ComPtr<ID3D12RootSignature> root;
   ComPtr<ID3D12PipelineState> pso;
@@ -189,10 +199,12 @@ public:
   void setIndexBuffer(BufferHandle buffer, bool index32, u64 offset) override;
   void draw(u32 vertexCount, u32 firstVertex) override;
   void drawIndexed(u32 indexCount, u32 firstIndex, i32 baseVertex) override;
+  void buildAccel(AccelHandle accel, std::span<const AccelInstance> instances) override;
 
   void begin(); // start of a frame
   ComPtr<ID3D12CommandAllocator> allocator;
   ComPtr<ID3D12GraphicsCommandList> cl;
+  ComPtr<ID3D12GraphicsCommandList4> cl4; // the same list; set when the device has ray queries
 
 private:
   void flush(); // apply pipeline-dependent state before a draw
@@ -269,6 +281,7 @@ public:
     ACE_HR(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, list_.allocator.Get(), nullptr, IID_PPV_ARGS(&list_.cl)),
            "CreateCommandList");
     list_.cl->Close();
+    if (desc.rayQueries) detectRayQueries();
     ACE_HR(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&copyAllocator_)), "CreateCommandAllocator");
     ACE_HR(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, copyAllocator_.Get(), nullptr, IID_PPV_ARGS(&copyList_)),
            "CreateCommandList");
@@ -427,7 +440,8 @@ public:
       size_t srvFirst = ranges.size();
       for (u32 b = 0; b < kMaxBindings; b++) {
         p.type[g][b] = layout.bindings[b];
-        if (layout.bindings[b] == BindingType::UniformBuffer || layout.bindings[b] == BindingType::StorageBuffer) {
+        if (layout.bindings[b] == BindingType::UniformBuffer || layout.bindings[b] == BindingType::StorageBuffer ||
+            layout.bindings[b] == BindingType::AccelerationStructure) {
           D3D12_ROOT_PARAMETER rp{};
           rp.ParameterType = layout.bindings[b] == BindingType::UniformBuffer ? D3D12_ROOT_PARAMETER_TYPE_CBV : D3D12_ROOT_PARAMETER_TYPE_SRV;
           rp.Descriptor.ShaderRegister = b;
@@ -583,6 +597,76 @@ public:
     pipelines_.remove(h.id);
   }
 
+  // ------------------------------------------------------------ ray tracing
+
+  bool supportsRayQueries() const override { return rayQueries_; }
+
+  // Sized once from the description (the driver's prebuild info); builds then
+  // reuse the memory, so a bottom level must keep its geometry counts.
+  AccelHandle createAccel(const AccelDesc& desc) override {
+    ACE_ASSERT(rayQueries_, "createAccel: this device has no ray queries (check supportsRayQueries)");
+    Accel a;
+    a.desc = desc;
+    D3D12_RAYTRACING_GEOMETRY_DESC geometries[2];
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs = accelInputs(a, desc.maxInstances, geometries);
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO sizes{};
+    device5_->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &sizes);
+    a.result = makeGpuBuffer(sizes.ResultDataMaxSizeInBytes, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+    a.scratch = makeGpuBuffer(std::max<u64>(sizes.ScratchDataSizeInBytes, 256), D3D12_RESOURCE_STATE_COMMON); // buffers promote to UAV on use
+    setName(a.result.Get(), desc.name);
+    if (desc.maxInstances > 0) {
+      a.instances = makeBuffer(D3D12_HEAP_TYPE_UPLOAD, (u64)desc.maxInstances * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), D3D12_RESOURCE_STATE_GENERIC_READ);
+      D3D12_RANGE noRead{0, 0};
+      ACE_HR(a.instances->Map(0, &noRead, (void**)&a.mappedInstances), "Map");
+    }
+    return {accels_.add(std::move(a))};
+  }
+
+  void destroy(AccelHandle h) override {
+    if (!h) return;
+    Accel& a = accels_.get(h.id);
+    garbage_.push_back(std::move(a.result));
+    garbage_.push_back(std::move(a.scratch));
+    if (a.instances) garbage_.push_back(std::move(a.instances));
+    accels_.remove(h.id);
+  }
+
+  // What a build of `a` reads: its geometry (bottom level) or `instanceCount`
+  // instances from its instance buffer (top level). `geometries` holds the
+  // descriptions the result points to.
+  D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS accelInputs(const Accel& a, u32 instanceCount, D3D12_RAYTRACING_GEOMETRY_DESC* geometries) {
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS in{};
+    in.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+    in.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+    if (a.desc.maxInstances > 0) {
+      in.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+      in.NumDescs = instanceCount;
+      in.InstanceDescs = a.instances ? a.instances->GetGPUVirtualAddress() : 0;
+      return in;
+    }
+    in.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+    in.NumDescs = a.desc.geometryCount;
+    in.pGeometryDescs = geometries;
+    for (u32 i = 0; i < a.desc.geometryCount; i++) {
+      const AccelGeometry& g = a.desc.geometries[i];
+      D3D12_GPU_VIRTUAL_ADDRESS address = buffers_.get(g.buffer.id).res->GetGPUVirtualAddress() + g.offset;
+      D3D12_RAYTRACING_GEOMETRY_DESC& d = geometries[i];
+      d = {};
+      d.Flags = g.opaque ? D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE : D3D12_RAYTRACING_GEOMETRY_FLAG_NONE;
+      if (g.boxes) {
+        d.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS;
+        d.AABBs.AABBCount = g.count;
+        d.AABBs.AABBs = {address, 24};
+      } else {
+        d.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+        d.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+        d.Triangles.VertexCount = g.count * 3;
+        d.Triangles.VertexBuffer = {address, 12};
+      }
+    }
+    return in;
+  }
+
   void writeBuffer(BufferHandle buffer, u64 offset, const void* data, u64 size) override {
     Buffer& b = buffers_.get(buffer.id);
     ACE_ASSERT(offset + size <= b.size, "writeBuffer out of range");
@@ -710,9 +794,33 @@ public:
   Pool<BindGroupLayoutDesc> layouts_;
   Pool<BindGroup> groups_;
   Pool<Pipeline> pipelines_;
+  Pool<Accel> accels_;
   DescriptorHeap views_, samplerHeap_, rtvs_, dsvs_;
 
 private:
+  // Inline ray tracing (RayQuery) needs DXR tier 1.1 and shader model 6.5.
+  void detectRayQueries() {
+    D3D12_FEATURE_DATA_D3D12_OPTIONS5 options{};
+    D3D12_FEATURE_DATA_SHADER_MODEL model{D3D_SHADER_MODEL_6_5};
+    bool tier = SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options, sizeof(options))) &&
+                options.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1;
+    bool sm65 = SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &model, sizeof(model))) &&
+                model.HighestShaderModel >= D3D_SHADER_MODEL_6_5;
+    if (!tier || !sm65 || FAILED(device_.As(&device5_)) || FAILED(list_.cl.As(&list_.cl4))) return;
+    rayQueries_ = true;
+    ACE_INFO("D3D12: hardware ray queries (DXR 1.1)");
+  }
+
+  // A buffer in GPU memory the GPU may write (acceleration structures, scratch).
+  ComPtr<ID3D12Resource> makeGpuBuffer(u64 size, D3D12_RESOURCE_STATES state) {
+    ComPtr<ID3D12Resource> r;
+    D3D12_HEAP_PROPERTIES hp = heapProps(D3D12_HEAP_TYPE_DEFAULT);
+    D3D12_RESOURCE_DESC rd = bufferDesc(size);
+    rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    ACE_HR(device_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr, IID_PPV_ARGS(&r)), "acceleration structure buffer");
+    return r;
+  }
+
   static void setName(ID3D12Object* o, const char* name) {
     if (!name || !*name) return;
     wchar_t w[128];
@@ -792,6 +900,8 @@ private:
 
   ComPtr<IDXGIFactory4> factory_;
   ComPtr<ID3D12Device> device_;
+  ComPtr<ID3D12Device5> device5_; // the same device; set when it has ray queries
+  bool rayQueries_ = false;
   ComPtr<ID3D12InfoQueue> infoQueue_;
   ComPtr<ID3D12CommandQueue> queue_;
   ComPtr<ID3D12Fence> fence_;
@@ -925,13 +1035,15 @@ void D3D12CommandList::flush() {
     u32 dynamic = 0;
     for (u32 b = 0; b < kMaxBindings; b++) {
       BindingType type = group.layout.bindings[b];
-      if (type != BindingType::UniformBuffer && type != BindingType::StorageBuffer) continue;
+      if (type != BindingType::UniformBuffer && type != BindingType::StorageBuffer && type != BindingType::AccelerationStructure) continue;
       const BindGroupEntry& e = group.desc.entries[b];
       u64 offset = e.offset;
       if (type == BindingType::UniformBuffer && dynamic < bound_[g].offsetCount) offset += bound_[g].offsets[dynamic++];
       i8 param = pipeline_->rootParam[g][b];
       if (param < 0) continue; // the pipeline does not use this binding
-      D3D12_GPU_VIRTUAL_ADDRESS address = dev_.buffers_.get(e.buffer.id).res->GetGPUVirtualAddress() + offset;
+      D3D12_GPU_VIRTUAL_ADDRESS address = type == BindingType::AccelerationStructure
+                                              ? dev_.accels_.get(e.accel.id).result->GetGPUVirtualAddress()
+                                              : dev_.buffers_.get(e.buffer.id).res->GetGPUVirtualAddress() + offset;
       ACE_ASSERT(type != BindingType::UniformBuffer || address % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT == 0,
                  "uniform buffer offset %llu is not 256-byte aligned", (unsigned long long)offset);
       if (type == BindingType::UniformBuffer) cl->SetGraphicsRootConstantBufferView((UINT)param, address);
@@ -962,6 +1074,33 @@ void D3D12CommandList::draw(u32 vertexCount, u32 firstVertex) {
 void D3D12CommandList::drawIndexed(u32 indexCount, u32 firstIndex, i32 baseVertex) {
   flush();
   cl->DrawIndexedInstanced(indexCount, 1, firstIndex, baseVertex, 0);
+}
+
+void D3D12CommandList::buildAccel(AccelHandle accel, std::span<const AccelInstance> instances) {
+  Accel& a = dev_.accels_.get(accel.id);
+  ACE_ASSERT(instances.size() <= a.desc.maxInstances, "buildAccel %s: %zu instances, room for %u", a.desc.name, instances.size(), a.desc.maxInstances);
+  for (size_t i = 0; i < instances.size(); i++) {
+    const AccelInstance& in = instances[i];
+    D3D12_RAYTRACING_INSTANCE_DESC& d = a.mappedInstances[i];
+    d = {};
+    memcpy(d.Transform, in.transform, sizeof(d.Transform));
+    d.InstanceID = in.id;
+    d.InstanceMask = 0xFF;
+    d.AccelerationStructure = dev_.accels_.get(in.bottom.id).result->GetGPUVirtualAddress();
+  }
+  // A UAV barrier before (passes earlier in the frame may still read the old
+  // contents) and after (later builds and passes read the new ones).
+  D3D12_RESOURCE_BARRIER uav{};
+  uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+  uav.UAV.pResource = a.result.Get();
+  cl->ResourceBarrier(1, &uav);
+  D3D12_RAYTRACING_GEOMETRY_DESC geometries[2];
+  D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
+  build.Inputs = dev_.accelInputs(a, (u32)instances.size(), geometries);
+  build.DestAccelerationStructureData = a.result->GetGPUVirtualAddress();
+  build.ScratchAccelerationStructureData = a.scratch->GetGPUVirtualAddress();
+  cl4->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+  cl->ResourceBarrier(1, &uav);
 }
 
 } // namespace

@@ -6,6 +6,7 @@
 //              [--hold <key>]...   keep a key pressed (scripted play tests)
 //              [--fixed-dt <seconds>]   every frame advances exactly this much
 //              [--frames-to <prefix>]   save every frame as <prefix>0000.png, ... (offscreen)
+//              [--software-rays]   path trace without ray-tracing hardware
 //              [--timing <first>]   print median / 90th percentile frame time of the frames
 //                                   from <first> on (one frame in flight: max of CPU and GPU)
 //
@@ -47,6 +48,7 @@ bool parseOptions(int argc, char** argv, Options& o) {
     else if (a == "--screenshot") o.screenshot = next();
     else if (a == "--frames") o.frames = atoi(next().c_str());
     else if (a == "--validation") o.app.validation = true;
+    else if (a == "--software-rays") o.app.softwareRays = true;
     else if (a == "--fixed-dt") o.fixedDt = (f32)atof(next().c_str());
     else if (a == "--frames-to") o.framesPrefix = next();
     else if (a == "--timing") o.timingFrom = atoi(next().c_str());

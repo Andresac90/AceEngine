@@ -4,6 +4,10 @@
 // devices. Conventions are made to match Metal/D3D: the viewport is flipped
 // (negative height) so +Y is up in clip space on every backend.
 //
+// Hardware ray queries (VK_KHR_ray_query) are enabled when the device has them
+// (Vulkan 1.2, acceleration structures, buffer device addresses); acceleration
+// structures are built on the frame's command buffer.
+//
 // Image layouts between passes: sampled render targets rest in
 // SHADER_READ_ONLY_OPTIMAL, the backbuffer in PRESENT_SRC, depth in
 // DEPTH_STENCIL_ATTACHMENT_OPTIMAL. Render passes do the transitions.
@@ -66,6 +70,14 @@ struct Pipeline {
   VkPipeline pipeline = VK_NULL_HANDLE;
   VkPipelineLayout layout = VK_NULL_HANDLE;
 };
+// An acceleration structure, the GPU buffer holding it, the scratch memory its
+// builds use and, for a top level, a host-visible instance list.
+struct Accel {
+  AccelDesc desc;
+  VkAccelerationStructureKHR handle = VK_NULL_HANDLE;
+  Buffer storage, scratch, instances;
+  VkDeviceAddress scratchAddress = 0, instanceAddress = 0, address = 0;
+};
 
 // Identifies a render pass object: attachment formats plus where each
 // attachment's contents come from (which fixes the initial layout).
@@ -94,6 +106,7 @@ public:
   void setIndexBuffer(BufferHandle buffer, bool index32, u64 offset) override;
   void draw(u32 vertexCount, u32 firstVertex) override;
   void drawIndexed(u32 indexCount, u32 firstIndex, i32 baseVertex) override;
+  void buildAccel(AccelHandle accel, std::span<const AccelInstance> instances) override;
 
   VkCommandBuffer cmd = VK_NULL_HANDLE;
 
@@ -109,7 +122,7 @@ public:
     createInstance(desc.validation);
     ACE_ASSERT(SDL_Vulkan_CreateSurface(window_, instance_, nullptr, &surface_), "SDL_Vulkan_CreateSurface: %s", SDL_GetError());
     pickPhysicalDevice();
-    createDevice();
+    createDevice(desc.rayQueries);
 
     VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -132,11 +145,12 @@ public:
     VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 4096},
                                     {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024},
                                     {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 8192},
-                                    {VK_DESCRIPTOR_TYPE_SAMPLER, 8192}};
+                                    {VK_DESCRIPTOR_TYPE_SAMPLER, 8192},
+                                    {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 64}}; // last: only with ray queries
     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dp.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     dp.maxSets = 8192;
-    dp.poolSizeCount = 4;
+    dp.poolSizeCount = rayQueries_ ? 5 : 4;
     dp.pPoolSizes = sizes;
     VK_CHECK(vkCreateDescriptorPool(device_, &dp, nullptr, &descriptorPool_));
 
@@ -158,6 +172,7 @@ public:
       vkDestroyPipelineLayout(device_, p.layout, nullptr);
     });
     layouts_.each([&](Layout& l) { vkDestroyDescriptorSetLayout(device_, l.layout, nullptr); });
+    accels_.each([&](Accel& a) { freeAccel(a); });
     shaders_.each([&](VkShaderModule& m) { vkDestroyShaderModule(device_, m, nullptr); });
     samplers_.each([&](VkSampler& s) { vkDestroySampler(device_, s, nullptr); });
     buffers_.each([&](Buffer& b) {
@@ -187,22 +202,14 @@ public:
   // ------------------------------------------------------------ resources
 
   BufferHandle createBuffer(const BufferDesc& desc) override {
-    Buffer b;
-    b.size = std::max<u64>(desc.size, 4);
-    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    info.size = b.size;
-    info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    if (desc.usage & BufferUsage_Vertex) info.usage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
-    if (desc.usage & BufferUsage_Index) info.usage |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
-    if (desc.usage & BufferUsage_Uniform) info.usage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-    if (desc.usage & BufferUsage_Storage) info.usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-    VK_CHECK(vkCreateBuffer(device_, &info, nullptr, &b.buffer));
-    VkMemoryRequirements req;
-    vkGetBufferMemoryRequirements(device_, b.buffer, &req);
-    b.memory = allocate(req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    VK_CHECK(vkBindBufferMemory(device_, b.buffer, b.memory, 0));
-    VK_CHECK(vkMapMemory(device_, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped));
-    return {buffers_.add(std::move(b))};
+    VkBufferUsageFlags usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (desc.usage & BufferUsage_Vertex) usage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    if (desc.usage & BufferUsage_Index) usage |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+    if (desc.usage & BufferUsage_Uniform) usage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    if (desc.usage & BufferUsage_Storage) usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if ((desc.usage & BufferUsage_AccelInput) && rayQueries_)
+      usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    return {buffers_.add(makeBuffer(std::max<u64>(desc.size, 4), usage, true))};
   }
 
   TextureHandle createTexture(const TextureDesc& desc) override {
@@ -293,6 +300,7 @@ public:
     VkWriteDescriptorSet writes[kMaxBindings];
     VkDescriptorBufferInfo buffers[kMaxBindings];
     VkDescriptorImageInfo images[kMaxBindings];
+    VkWriteDescriptorSetAccelerationStructureKHR accels[kMaxBindings];
     u32 count = 0;
     for (u32 b = 0; b < kMaxBindings; b++) {
       BindingType type = layout.desc.bindings[b];
@@ -310,6 +318,11 @@ public:
       } else if (type == BindingType::Texture) {
         images[count] = {VK_NULL_HANDLE, textures_.get(e.texture.id).view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         w.pImageInfo = &images[count];
+      } else if (type == BindingType::AccelerationStructure) {
+        accels[count] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+        accels[count].accelerationStructureCount = 1;
+        accels[count].pAccelerationStructures = &accels_.get(e.accel.id).handle;
+        w.pNext = &accels[count];
       } else {
         images[count] = {samplers_.get(e.sampler.id), VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
         w.pImageInfo = &images[count];
@@ -475,6 +488,93 @@ public:
       vkDestroyPipeline(device_, p.pipeline, nullptr);
       vkDestroyPipelineLayout(device_, p.layout, nullptr);
     });
+  }
+
+  // ------------------------------------------------------------ ray tracing
+
+  bool supportsRayQueries() const override { return rayQueries_; }
+
+  // Sized once from the description (vkGetAccelerationStructureBuildSizesKHR);
+  // builds then reuse the memory, so a bottom level must keep its geometry counts.
+  AccelHandle createAccel(const AccelDesc& desc) override {
+    ACE_ASSERT(rayQueries_, "createAccel: this device has no ray queries (check supportsRayQueries)");
+    Accel a;
+    a.desc = desc;
+    if (desc.maxInstances > 0) {
+      a.instances = makeBuffer((u64)desc.maxInstances * sizeof(VkAccelerationStructureInstanceKHR),
+                               VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, true);
+      a.instanceAddress = bufferAddress(a.instances.buffer);
+    }
+    VkAccelerationStructureGeometryKHR geometries[2];
+    u32 counts[2];
+    VkAccelerationStructureBuildGeometryInfoKHR info = accelInputs(a, desc.maxInstances, geometries, counts);
+    VkAccelerationStructureBuildSizesInfoKHR sizes{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+    vkGetAccelerationStructureBuildSizes_(device_, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info, counts, &sizes);
+    a.storage = makeBuffer(sizes.accelerationStructureSize, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, false);
+    u64 align = scratchAlignment_;
+    a.scratch = makeBuffer(sizes.buildScratchSize + align, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, false);
+    a.scratchAddress = (bufferAddress(a.scratch.buffer) + align - 1) / align * align;
+    VkAccelerationStructureCreateInfoKHR ci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
+    ci.buffer = a.storage.buffer;
+    ci.size = sizes.accelerationStructureSize;
+    ci.type = info.type;
+    VK_CHECK(vkCreateAccelerationStructure_(device_, &ci, nullptr, &a.handle));
+    VkAccelerationStructureDeviceAddressInfoKHR ai{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
+    ai.accelerationStructure = a.handle;
+    a.address = vkGetAccelerationStructureDeviceAddress_(device_, &ai);
+    return {accels_.add(std::move(a))};
+  }
+
+  void destroy(AccelHandle h) override {
+    if (!h) return;
+    Accel a = accels_.get(h.id);
+    accels_.remove(h.id);
+    deletions_.push_back([this, a] { freeAccel(a); });
+  }
+
+  // What a build of `a` reads: its geometry (bottom level) or `instanceCount`
+  // instances (top level). `geometries` and `counts` (primitives per geometry)
+  // are filled for the call.
+  VkAccelerationStructureBuildGeometryInfoKHR accelInputs(const Accel& a, u32 instanceCount, VkAccelerationStructureGeometryKHR* geometries, u32* counts) {
+    VkAccelerationStructureBuildGeometryInfoKHR info{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+    info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+    info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+    info.pGeometries = geometries;
+    if (a.desc.maxInstances > 0) {
+      info.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+      info.geometryCount = 1;
+      geometries[0] = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+      geometries[0].geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+      geometries[0].geometry.instances = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR};
+      geometries[0].geometry.instances.data.deviceAddress = a.instanceAddress;
+      counts[0] = instanceCount;
+      return info;
+    }
+    info.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+    info.geometryCount = a.desc.geometryCount;
+    for (u32 i = 0; i < a.desc.geometryCount; i++) {
+      const AccelGeometry& g = a.desc.geometries[i];
+      VkDeviceAddress address = bufferAddress(buffers_.get(g.buffer.id).buffer) + g.offset;
+      VkAccelerationStructureGeometryKHR& d = geometries[i];
+      d = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+      d.flags = g.opaque ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0;
+      if (g.boxes) {
+        d.geometryType = VK_GEOMETRY_TYPE_AABBS_KHR;
+        d.geometry.aabbs = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR};
+        d.geometry.aabbs.data.deviceAddress = address;
+        d.geometry.aabbs.stride = 24;
+      } else {
+        d.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+        d.geometry.triangles = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR};
+        d.geometry.triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+        d.geometry.triangles.vertexData.deviceAddress = address;
+        d.geometry.triangles.vertexStride = 12;
+        d.geometry.triangles.maxVertex = g.count * 3 - 1;
+        d.geometry.triangles.indexType = VK_INDEX_TYPE_NONE_KHR;
+      }
+      counts[i] = g.count;
+    }
+    return info;
   }
 
   void writeBuffer(BufferHandle buffer, u64 offset, const void* data, u64 size) override {
@@ -677,7 +777,10 @@ public:
   Pool<Layout> layouts_;
   Pool<BindGroup> groups_;
   Pool<Pipeline> pipelines_;
+  Pool<Accel> accels_;
   std::vector<std::function<void()>> deletions_;
+  bool rayQueries_ = false;
+  PFN_vkCmdBuildAccelerationStructuresKHR vkCmdBuildAccelerationStructures_ = nullptr;
   TextureHandle backbuffer_;
   bool backbufferWritten_ = false;
   bool presenting_ = true;
@@ -688,6 +791,7 @@ private:
       case BindingType::UniformBuffer: return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
       case BindingType::StorageBuffer: return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
       case BindingType::Texture: return VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+      case BindingType::AccelerationStructure: return VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
       default: return VK_DESCRIPTOR_TYPE_SAMPLER;
     }
   }
@@ -729,7 +833,12 @@ private:
     }
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pEngineName = "AceEngine";
-    app.apiVersion = VK_API_VERSION_1_1;
+    // 1.1 is all the engine needs; 1.2 where the loader has it, for ray queries
+    // (their SPIR-V is version 1.4, which needs a 1.2 device).
+    u32 loaderVersion = VK_API_VERSION_1_1;
+    vkEnumerateInstanceVersion(&loaderVersion);
+    instanceVersion_ = loaderVersion >= VK_API_VERSION_1_2 ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1;
+    app.apiVersion = instanceVersion_;
     info.pApplicationInfo = &app;
     info.enabledExtensionCount = (u32)exts.size();
     info.ppEnabledExtensionNames = exts.data();
@@ -770,14 +879,16 @@ private:
     ACE_INFO("Vulkan device: %s", props.deviceName);
   }
 
-  void createDevice() {
+  void createDevice(bool wantRayQueries) {
     u32 n = 0;
     vkEnumerateDeviceExtensionProperties(physical_, nullptr, &n, nullptr);
     std::vector<VkExtensionProperties> available(n);
     vkEnumerateDeviceExtensionProperties(physical_, nullptr, &n, available.data());
+    auto has = [&](const char* name) {
+      return std::any_of(available.begin(), available.end(), [&](const VkExtensionProperties& e) { return strcmp(e.extensionName, name) == 0; });
+    };
     std::vector<const char*> exts = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
-    for (const VkExtensionProperties& e : available)
-      if (strcmp(e.extensionName, "VK_KHR_portability_subset") == 0) exts.push_back("VK_KHR_portability_subset"); // required when present
+    if (has("VK_KHR_portability_subset")) exts.push_back("VK_KHR_portability_subset"); // required when present
 
     VkPhysicalDeviceFeatures supported, enabled{};
     vkGetPhysicalDeviceFeatures(physical_, &supported);
@@ -791,6 +902,36 @@ private:
     features2.pNext = &drawParams;
     vkGetPhysicalDeviceFeatures2(physical_, &features2);
     ACE_ASSERT(drawParams.shaderDrawParameters, "this GPU lacks shaderDrawParameters, which the engine shaders require");
+
+    // Hardware ray queries: a Vulkan 1.2 device with the acceleration-structure
+    // and ray-query extensions and buffer device addresses (the structures are
+    // built from GPU addresses). Requested features chain after drawParams.
+    VkPhysicalDeviceBufferDeviceAddressFeatures addresses{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR structures{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+    VkPhysicalDeviceRayQueryFeaturesKHR queries{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(physical_, &props);
+    if (wantRayQueries && instanceVersion_ >= VK_API_VERSION_1_2 && props.apiVersion >= VK_API_VERSION_1_2 && has(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
+        has(VK_KHR_RAY_QUERY_EXTENSION_NAME) && has(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME)) {
+      addresses.pNext = &structures;
+      structures.pNext = &queries;
+      VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+      query.pNext = &addresses;
+      vkGetPhysicalDeviceFeatures2(physical_, &query);
+      rayQueries_ = addresses.bufferDeviceAddress && structures.accelerationStructure && queries.rayQuery;
+    }
+    if (rayQueries_) {
+      for (const char* e : {VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, VK_KHR_RAY_QUERY_EXTENSION_NAME, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME})
+        exts.push_back(e);
+      // Enable only what is used (the query above filled in everything supported).
+      addresses = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES, &structures};
+      addresses.bufferDeviceAddress = VK_TRUE;
+      structures = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, &queries};
+      structures.accelerationStructure = VK_TRUE;
+      queries = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+      queries.rayQuery = VK_TRUE;
+      drawParams.pNext = &addresses;
+    }
 
     f32 priority = 1.0f;
     VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -807,14 +948,66 @@ private:
     VK_CHECK(vkCreateDevice(physical_, &info, nullptr, &device_));
     vkGetDeviceQueue(device_, queueFamily_, 0, &queue_);
     vkGetPhysicalDeviceMemoryProperties(physical_, &memoryProps_);
+    if (rayQueries_) loadRayQueryFunctions();
+  }
+
+  // Extension functions are not exported by the loader: look them up on the device.
+  void loadRayQueryFunctions() {
+    auto load = [&](auto& fn, const char* name) { fn = (std::remove_reference_t<decltype(fn)>)vkGetDeviceProcAddr(device_, name); ACE_ASSERT(fn, "Vulkan: %s missing", name); };
+    load(vkGetAccelerationStructureBuildSizes_, "vkGetAccelerationStructureBuildSizesKHR");
+    load(vkCreateAccelerationStructure_, "vkCreateAccelerationStructureKHR");
+    load(vkDestroyAccelerationStructure_, "vkDestroyAccelerationStructureKHR");
+    load(vkGetAccelerationStructureDeviceAddress_, "vkGetAccelerationStructureDeviceAddressKHR");
+    load(vkCmdBuildAccelerationStructures_, "vkCmdBuildAccelerationStructuresKHR");
+    load(vkGetBufferDeviceAddress_, "vkGetBufferDeviceAddress");
+    VkPhysicalDeviceAccelerationStructurePropertiesKHR as{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
+    VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &as};
+    vkGetPhysicalDeviceProperties2(physical_, &props);
+    scratchAlignment_ = std::max<u32>(as.minAccelerationStructureScratchOffsetAlignment, 1);
+    ACE_INFO("Vulkan: hardware ray queries (VK_KHR_ray_query)");
+  }
+
+  // A buffer with its own memory: host-visible and mapped (`host`), or GPU-only.
+  // Buffers the GPU reads by address get memory allocated for device addresses.
+  Buffer makeBuffer(u64 size, VkBufferUsageFlags usage, bool host) {
+    Buffer b;
+    b.size = size;
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = size;
+    info.usage = usage;
+    VK_CHECK(vkCreateBuffer(device_, &info, nullptr, &b.buffer));
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(device_, b.buffer, &req);
+    b.memory = allocate(req, host ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                        (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0);
+    VK_CHECK(vkBindBufferMemory(device_, b.buffer, b.memory, 0));
+    if (host) VK_CHECK(vkMapMemory(device_, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped));
+    return b;
+  }
+
+  VkDeviceAddress bufferAddress(VkBuffer buffer) {
+    VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    info.buffer = buffer;
+    return vkGetBufferDeviceAddress_(device_, &info);
+  }
+
+  void freeAccel(const Accel& a) {
+    if (a.handle) vkDestroyAccelerationStructure_(device_, a.handle, nullptr);
+    for (const Buffer* b : {&a.storage, &a.scratch, &a.instances}) {
+      vkDestroyBuffer(device_, b->buffer, nullptr);
+      vkFreeMemory(device_, b->memory, nullptr);
+    }
   }
 
   // shortcut: one VkDeviceMemory per resource. Drivers cap the allocation count
   // (often 4096); switch to a sub-allocator (e.g. VMA) before shipping big scenes.
-  VkDeviceMemory allocate(const VkMemoryRequirements& req, VkMemoryPropertyFlags flags) {
+  VkDeviceMemory allocate(const VkMemoryRequirements& req, VkMemoryPropertyFlags flags, bool deviceAddress = false) {
     for (u32 i = 0; i < memoryProps_.memoryTypeCount; i++) {
       if (!(req.memoryTypeBits & (1u << i)) || (memoryProps_.memoryTypes[i].propertyFlags & flags) != flags) continue;
+      VkMemoryAllocateFlagsInfo addressable{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+      addressable.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
       VkMemoryAllocateInfo info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+      if (deviceAddress) info.pNext = &addressable;
       info.allocationSize = req.size;
       info.memoryTypeIndex = i;
       VkDeviceMemory memory;
@@ -954,6 +1147,13 @@ private:
   VkSurfaceKHR surface_ = VK_NULL_HANDLE;
   VkPhysicalDevice physical_ = VK_NULL_HANDLE;
   VkPhysicalDeviceMemoryProperties memoryProps_{};
+  u32 instanceVersion_ = VK_API_VERSION_1_1;
+  u32 scratchAlignment_ = 1; // of acceleration-structure build scratch addresses
+  PFN_vkGetAccelerationStructureBuildSizesKHR vkGetAccelerationStructureBuildSizes_ = nullptr;
+  PFN_vkCreateAccelerationStructureKHR vkCreateAccelerationStructure_ = nullptr;
+  PFN_vkDestroyAccelerationStructureKHR vkDestroyAccelerationStructure_ = nullptr;
+  PFN_vkGetAccelerationStructureDeviceAddressKHR vkGetAccelerationStructureDeviceAddress_ = nullptr;
+  PFN_vkGetBufferDeviceAddress vkGetBufferDeviceAddress_ = nullptr;
   u32 queueFamily_ = 0;
   VkQueue queue_ = VK_NULL_HANDLE;
   VkCommandPool commandPool_ = VK_NULL_HANDLE;
@@ -1101,6 +1301,41 @@ void VulkanCommandList::draw(u32 vertexCount, u32 firstVertex) { vkCmdDraw(cmd, 
 
 void VulkanCommandList::drawIndexed(u32 indexCount, u32 firstIndex, i32 baseVertex) {
   vkCmdDrawIndexed(cmd, indexCount, 1, firstIndex, baseVertex, 0);
+}
+
+void VulkanCommandList::buildAccel(AccelHandle accel, std::span<const AccelInstance> instances) {
+  Accel& a = dev_.accels_.get(accel.id);
+  ACE_ASSERT(instances.size() <= a.desc.maxInstances, "buildAccel %s: %zu instances, room for %u", a.desc.name, instances.size(), a.desc.maxInstances);
+  auto* out = (VkAccelerationStructureInstanceKHR*)a.instances.mapped;
+  for (size_t i = 0; i < instances.size(); i++) {
+    const AccelInstance& in = instances[i];
+    out[i] = {};
+    memcpy(out[i].transform.matrix, in.transform, sizeof(out[i].transform.matrix));
+    out[i].instanceCustomIndex = in.id;
+    out[i].mask = 0xFF;
+    out[i].accelerationStructureReference = dev_.accels_.get(in.bottom.id).address;
+  }
+  // Passes and builds earlier in the frame may still read the old contents.
+  VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  before.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+  before.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                       VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0, 1, &before, 0, nullptr, 0, nullptr);
+  VkAccelerationStructureGeometryKHR geometries[2];
+  u32 counts[2];
+  VkAccelerationStructureBuildGeometryInfoKHR info = dev_.accelInputs(a, (u32)instances.size(), geometries, counts);
+  info.dstAccelerationStructure = a.handle;
+  info.scratchData.deviceAddress = a.scratchAddress;
+  VkAccelerationStructureBuildRangeInfoKHR ranges[2] = {};
+  for (u32 i = 0; i < info.geometryCount; i++) ranges[i].primitiveCount = counts[i];
+  const VkAccelerationStructureBuildRangeInfoKHR* rangeList = ranges;
+  dev_.vkCmdBuildAccelerationStructures_(cmd, 1, &info, &rangeList);
+  // Later builds (a top level over this bottom level) and fragment shaders read the result.
+  VkMemoryBarrier done{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+  done.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+  done.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                       VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &done, 0, nullptr, 0, nullptr);
 }
 
 } // namespace

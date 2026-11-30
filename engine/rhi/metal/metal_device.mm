@@ -233,6 +233,7 @@ public:
 
   // ARC keeps a resource alive while a command buffer still references it, so
   // dropping our reference is already a safe deferred destroy.
+  using Device::destroy; // acceleration structures: none here (no hardware ray queries on this backend yet)
   void destroy(BufferHandle h) override { buffers_.remove(h.id); }
   void destroy(TextureHandle h) override { textures_.remove(h.id); }
   void destroy(SamplerHandle h) override { samplers_.remove(h.id); }

@@ -3,7 +3,7 @@
 //   ace_editor                          reopen the last project, or ask for one (folder picker)
 //   ace_editor [project_dir]            open that project
 //   ace_editor --new <dir>              create a starter project there and open it
-//   options: --backend metal|vulkan|d3d12, --validation,
+//   options: --backend metal|vulkan|d3d12, --validation, --software-rays (no ray-tracing hardware),
 //            --export macos|ios-simulator|ios-device   run File > Export, exit when done
 //            --focus <panel>   show a panel: Render, Palette, Assets, Console, Shaders, ShaderGraph or Commands
 //            --autotest   scripted interaction test; exits non-zero on failure (use a project copy)
@@ -50,6 +50,7 @@ int parseOptions(int argc, char** argv, Options& o) {
         return 2;
       }
     } else if (a == "--validation") o.app.validation = true;
+    else if (a == "--software-rays") o.app.softwareRays = true;
     else if (a == "--screenshot") o.screenshot = next();
     else if (a == "--frames") o.frames = atoi(next().c_str());
     else if (a == "--select") o.select = next();

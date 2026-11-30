@@ -35,6 +35,7 @@ struct AppDesc {
   int width = 1280, height = 720;
   rhi::Backend backend = rhi::defaultBackend();
   bool validation = false;
+  bool softwareRays = false; // trace without the GPU's ray-tracing hardware (comparisons, timings)
   bool resizable = true;
   bool hidden = false; // for screenshots and automated tests: render offscreen without showing a window
 };

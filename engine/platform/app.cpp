@@ -30,7 +30,7 @@ bool App::init(const AppDesc& desc) {
     ACE_ERROR("SDL_CreateWindow failed: %s", SDL_GetError());
     return false;
   }
-  device = rhi::createDevice({desc.backend, window, true, desc.validation});
+  device = rhi::createDevice({desc.backend, window, true, desc.validation, !desc.softwareRays});
   if (!device) return false;
   lastCounter_ = SDL_GetPerformanceCounter();
   return true;
