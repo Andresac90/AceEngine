@@ -121,6 +121,15 @@ Backend status at a glance (2026-11-21):
   folders (`NO_DEFAULT_PATH`); `-DSLANGC=<path>` still overrides.
   *Evidence:* fresh configure downloads 2026.22 and everything compiles.
   *Open:* nothing.
+- **Hardware ray tracing (2026-11-30, Windows, RTX 5070 Ti):** D3D12 (DXR
+  1.1) and Vulkan (`VK_KHR_ray_query`) trace the path tracer's rays with the
+  RT cores (RENDERING.md sections 3 and 8); Metal keeps the software walk.
+  Arena 63 -> 21.5 ms on D3D12. Hardware vs `--software-rays` agree to the
+  noise; D3D12 vs Vulkan 0.02%; `--validation` clean on both; `ace_tests`
+  and the editor autotest pass. *Open:* the Mac must re-check that Metal
+  still builds (`rhi.h` gained defaulted virtuals, `metal_device.mm` a
+  `using Device::destroy`) and that `pathtrace_hw` compiles with its slangc;
+  AMD and Intel GPUs untested.
 - Not checked on Windows: playing or editing by hand, AMD GPUs, the Intel
   iGPU (D3D12 or Vulkan), Windows export; Windows HiDPI may still scale the
   window blurrily (see below).
@@ -556,7 +565,8 @@ otherwise; ask the owner before installing anything.
 3. **Path tracer**: done: emissive sampling (power-weighted), denoiser
    (spatial, per-pixel tolerance), temporal reprojection, reflections,
    textures and sprites, SAH BVH with ordered traversal, bounce light from
-   the real sky, crowds (section 8b). **Next, forest performance while
+   the real sky, crowds (section 8b), hardware ray queries on D3D12 and
+   Vulkan (Metal next: intersection queries). **Next, forest performance while
    walking** (the priority), then a two-level BVH for ordinary moving meshes;
    for crowds: skinning via tetrahedral cages, raster LOD/culling, ReSTIR
    for many lights. The ordered list of ideas is in RENDERING.md section 13.

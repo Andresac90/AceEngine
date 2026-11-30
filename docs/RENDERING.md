@@ -79,6 +79,17 @@ header comment first).
   window (macOS stops handing out drawables to invisible windows).
 - Only vertex and fragment stages exist (no compute yet); the path tracer and
   denoiser run as fullscreen fragment passes for that reason.
+- **Hardware ray tracing** (optional, `Device::supportsRayQueries`): inline
+  ray queries from any shader, against acceleration structures
+  (`createAccel`, `CommandList::buildAccel`, binding type
+  `AccelerationStructure`). A bottom level holds triangles (3 corners each, no
+  index buffer) or boxes (min, max; a NaN min.x skips one), read from
+  `BufferUsage_AccelInput` buffers; non-opaque geometry is handed to the shader
+  to accept or reject. A top level holds instances. Builds are recorded outside
+  render passes, each wrapped in barriers, so the frame's earlier passes and
+  later passes and builds see the right contents. The device methods have
+  "not supported" defaults, so Metal needs no code until it gets them.
+  `--software-rays` (player and editor) turns them off for comparisons.
 
 How each backend maps the interface:
 
@@ -94,6 +105,7 @@ How each backend maps the interface:
 | Upload / read-back | `replaceRegion` / blit + wait | staging buffer + wait | staging buffer on a separate command list + fence wait |
 | GPU choice | system default | first suitable device | high-performance adapter (`EnumAdapterByGpuPreference`) |
 | Debug | Xcode | `--validation`: Khronos validation layer | `--validation`: debug layer, messages printed after each frame |
+| Ray queries | not yet (`supportsRayQueries` false) | Vulkan 1.2 device with `VK_KHR_acceleration_structure`, `VK_KHR_ray_query`, buffer device addresses; extension functions loaded with `vkGetDeviceProcAddr` | DXR tier 1.1 and shader model 6.5; the top level binds as a root SRV |
 
 Ordering rule: call `setPipeline` before `setBindGroup` (Metal and Vulkan
 resolve bindings against the current pipeline; D3D12 applies groups at draw
@@ -131,6 +143,7 @@ The files:
 | `fullscreen.hlsli` | the vertex shader of every full-screen pass (one triangle from the vertex index) |
 | `crowd.hlsli` | crowd animation, shared by the raster crowd and the path tracer |
 | one `.hlsl` per pass | `mesh`, `shadow`, `crowd`, `reflections`, `pathtrace`, `pt_copy`, `pt_denoise`, `pt_compose`, `probe_post`, `texel_splat`, `present`, `imgui` |
+| `pathtrace_hw.hlsl` | `pathtrace.hlsl` with `ACE_HARDWARE_RAYS`: hardware ray queries. `<name>_hw` files compile as SPIR-V 1.4 with ray queries and shader model 6.5 |
 
 The editor's Shaders tab (View > Shaders) shows any of them as HLSL or as a
 graph of entry point, functions and resources.
@@ -277,8 +290,37 @@ one-off measurement and are withdrawn.
 
 ## 8. Path tracer (`path_tracer.*`, `pathtrace.hlsl`)
 
-A software path tracer in a fullscreen fragment shader, so it runs on every
-backend without ray-tracing hardware or compute shaders.
+A path tracer in a fullscreen fragment shader. Where the GPU has ray-tracing
+hardware (D3D12 with DXR 1.1, Vulkan with ray queries) the rays are traced by
+it; everywhere else (Metal, older GPUs, `--software-rays`) the shader walks
+its own BVH. Only `trace()` differs between the two; the shading, history,
+denoiser and compose are the same code.
+
+**Hardware rays** (`pathtrace_hw`, `PathTracer::buildAccelerationStructures`).
+Up to four bottom levels, each an instance of one top level whose
+`InstanceID()` is the index of its first item, so an item is
+`InstanceID() + PrimitiveIndex()`:
+
+| Bottom level | Holds | Built |
+| --- | --- | --- |
+| opaque triangles | the scene, world space (`triangles[]` lists them first) | when the scene changes |
+| sprite cards | non-opaque: the shader rejects transparent texels | with the scene |
+| seated people | one box per person (`CrowdRenderer::boxes`, the static top level's leaves) | at load, and on each refit during an event or the wave |
+| actors | one box per moving person, 64 slots (free ones skipped) | every frame |
+
+A person's box only tells the hardware that a ray passes that person;
+`traceMember`, the same code as the software walk, then tests the body parts.
+The top level is rebuilt when a bottom level was, or when the set of instances
+changes. Hardware and software images agree to the noise: arena ice shot
+0.78% of pixels differ, scattered single pixels; averaged over 8x8 blocks the
+difference (0.15 of 255) is the size of the image's own frame-to-frame noise.
+Path-traced village in world pixels: 0.05%.
+
+| RTX 5070 Ti laptop, path traced, `--timing` | Hardware | Software |
+| --- | --- | --- |
+| Arena, default shot, D3D12 | 21.5 ms | 63.1 ms |
+| Arena, ice level (shot 3), D3D12 | 16.6 ms | 51.6 ms |
+| Arena, ice level, Vulkan | 23.1 ms | 63.0 ms |
 
 **Acceleration structure.** `PathTracer::rebuild` flattens all meshes and
 sprite cards to world-space triangles and builds one BVH with a **binned
@@ -605,6 +647,9 @@ often under load; treat as relative numbers):
 Walking is the expensive case: the eye probe and every new grid probe are
 traced from zero samples. A still camera settles and gets cheap.
 
+Windows, RTX 5070 Ti laptop: the path-traced arena takes 21.5 ms with
+hardware ray queries, 63.1 ms with the software walk (section 8).
+
 The arena (section 8b): 68.7 ms path traced with 18,125 people (2 bounces),
 45.7 ms with one bounce, 18 ms raster. Measure with `ace_player --timing
 <first frame>`: before 2026-11-27 timings were wall-clock runs, and on the
@@ -618,8 +663,13 @@ above are pessimistic.
   resolution; simpler far trees; cap secondary-ray distance. Then a two-level
   BVH (per-mesh BLAS built once, TLAS per frame) so moving objects do not
   rebuild everything, and a temporal denoiser with motion reprojection.
-  Hardware ray queries (Metal, Vulkan, DXR) can come later behind the same
-  interface.
+- Hardware rays: the scene is one bottom level rebuilt whenever anything moves
+  (as the software BVH is); per-mesh bottom levels would make moving objects
+  cheap. Metal has no hardware path yet (Apple's intersection queries would
+  fit the same interface). In world-pixel mode with billboards, each probe
+  face rebuilds the scene with its own sprite camera inside one frame, and
+  the CPU rewrites the shared triangle buffers between passes already
+  recorded (true of the software path too).
 - Crowds: rigid parts cannot stretch (no skinning); a tetrahedral cage per
   person (Gruen et al. 2026) would allow smooth deformation with the same
   static rest-pose BVHs. Only point/sun lights and one emissive sample per

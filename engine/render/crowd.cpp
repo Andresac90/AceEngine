@@ -1,5 +1,6 @@
 #include "render/crowd.h"
 #include <algorithm>
+#include <limits>
 
 
 namespace ace {
@@ -14,6 +15,7 @@ using gpu::CrowdTriangle;
 using gpu::CrowdVertex;
 
 constexpr f32 kBlendMargin = 0.05f; // metres; see the bounds in parsePack
+static_assert(sizeof(Aabb) == 24, "hardware ray tracing reads the people's boxes as 6 floats each");
 
 // A character-space box placed in the world for one person (yaw, scale, position).
 Aabb placeBox(const Aabb& box, const GpuMember& m) {
@@ -22,6 +24,14 @@ Aabb placeBox(const Aabb& box, const GpuMember& m) {
     vec3 p = vec3(c & 1 ? box.max.x : box.min.x, c & 2 ? box.max.y : box.min.y, c & 4 ? box.max.z : box.min.z) * m.scale;
     b.grow(vec3(m.cosYaw * p.x + m.sinYaw * p.z, p.y, -m.sinYaw * p.x + m.cosYaw * p.z) + m.feet);
   }
+  return b;
+}
+
+// A box hardware ray tracing skips (min.x NaN): the free actor slots.
+Aabb unusedBox() {
+  Aabb b;
+  b.min = vec3(std::numeric_limits<f32>::quiet_NaN(), 0.0f, 0.0f);
+  b.max = vec3(0.0f);
   return b;
 }
 
@@ -261,8 +271,9 @@ CrowdRenderer::CrowdRenderer(Renderer& renderer, BindGroupLayoutHandle frameLayo
   BindGroupLayoutDesc t;
   t.bindings[0] = BindingType::UniformBuffer;
   for (int b = 1; b <= 4; b++) t.bindings[b] = BindingType::StorageBuffer;
+  rasterLayout_ = dev.createBindGroupLayout(t); // uniforms + 4 storage buffers
+  t.bindings[5] = BindingType::StorageBuffer;   // the path tracer also gets the people's boxes
   traceLayout_ = dev.createBindGroupLayout(t);
-  rasterLayout_ = dev.createBindGroupLayout(t); // same shape: uniforms + 4 storage buffers
 
   PipelineDesc p;
   p.name = "crowd";
@@ -282,6 +293,7 @@ CrowdRenderer::CrowdRenderer(Renderer& renderer, BindGroupLayoutHandle frameLayo
 
   // Placeholders, so the path tracer can always bind group 1.
   for (BufferHandle* b : {&nodes_, &members_, &table_, &tris_, &verts_, &list_}) *b = dev.createBuffer({256, BufferUsage_Storage, "crowd (empty)"});
+  boxes_ = dev.createBuffer({256, BufferUsage_Storage | BufferUsage_AccelInput, "crowd boxes (empty)"});
   createGroups();
 }
 
@@ -299,6 +311,7 @@ void CrowdRenderer::createGroups() {
   g.entries[2].buffer = members_;
   g.entries[3].buffer = table_;
   g.entries[4].buffer = tris_;
+  g.entries[5].buffer = boxes_;
   traceGroup_ = dev.createBindGroup(g);
   BindGroupDesc rg;
   rg.layout = rasterLayout_;
@@ -483,6 +496,9 @@ bool CrowdRenderer::load(Scene& scene, Assets& assets, const Crowd& crowd) {
   upload(tris_, tris.data(), tris.size() * sizeof(CrowdTriangle), "crowd triangles");
   upload(verts_, verts.data(), verts.size() * sizeof(CrowdVertex), "crowd vertices");
   upload(list_, list.data(), list.size() * sizeof(u32), "crowd draw list");
+  dev.destroy(boxes_);
+  boxes_ = dev.createBuffer({(u64)(staticCount_ + kMaxActors) * sizeof(Aabb), BufferUsage_Storage | BufferUsage_AccelInput, "crowd boxes"});
+  writeStaticBoxes();
   createGroups();
   version_++;
   ACE_INFO("crowd: %u people, %u models x %u clips, %zu part triangles, %zu nodes", staticCount_, modelCount, clipCount, tris.size(), nodes.size());
@@ -608,7 +624,19 @@ void CrowdRenderer::update(Scene& scene, Assets& assets, f64 seconds) {
     }
     dev.writeBuffer(list_, (u64)listStatic_ * sizeof(u32), list.data(), list.size() * sizeof(u32));
     data_.dynamicRoot = (int)dynamicNodeBase_;
+    std::vector<Aabb> placed(kMaxActors, unusedBox());
+    for (u32 i = 0; i < actorCount_; i++) placed[i] = boxes[order[i]];
+    dev.writeBuffer(boxes_, (u64)staticCount_ * sizeof(Aabb), placed.data(), placed.size() * sizeof(Aabb));
   }
+}
+
+// The seated people's boxes, in member order: one person per leaf of the static top level.
+void CrowdRenderer::writeStaticBoxes() {
+  std::vector<Aabb> boxes(staticCount_);
+  for (const Node& n : staticNodes_)
+    if (n.count == 1) boxes[n.leftFirst] = Aabb{n.boxMin, n.boxMax};
+  if (!boxes.empty()) r_.device().writeBuffer(boxes_, 0, boxes.data(), boxes.size() * sizeof(Aabb));
+  boxesVersion_++;
 }
 
 // Same hash as pcgHash in common.hlsli (the reaction delay must match the shader's).
@@ -691,6 +719,7 @@ void CrowdRenderer::refitStatic(bool busy) {
     n.boxMax = b.max;
   }
   r_.device().writeBuffer(nodes_, 0, staticNodes_.data(), staticNodes_.size() * sizeof(Node));
+  writeStaticBoxes();
 }
 
 void CrowdRenderer::drawRaster(CommandList& cmd, BindGroupHandle frameGroup, u32 frameOffset, bool capture) {

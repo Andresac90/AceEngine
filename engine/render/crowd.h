@@ -89,6 +89,13 @@ public:
   // Path tracing: bind group 1 of pathtrace.hlsl (empty but valid without a crowd).
   rhi::BindGroupLayoutHandle traceLayout() const { return traceLayout_; }
   void bindTrace(rhi::CommandList& cmd);
+  // Hardware ray tracing: every person's world box ({min, max}, 24 bytes), the
+  // seated people first, then kMaxActors slots for the moving actors (unused
+  // ones skipped). The seated boxes change only when boxesVersion() does.
+  rhi::BufferHandle boxes() const { return boxes_; }
+  u32 seatedPeople() const { return staticCount_; }
+  u32 actors() const { return actorCount_; }
+  u64 boxesVersion() const { return boxesVersion_; }
 
 private:
   bool load(Scene& scene, Assets& assets, const Crowd& crowd);
@@ -99,11 +106,12 @@ private:
   f32 overrideAt(const GpuMember& m, f32 seconds, u32& clip, f32& clipSeconds) const;
   u32 frameAt(u32 clip, u32 frames, f32 seconds) const; // mirror of crowdFrame
   void createGroups();
+  void writeStaticBoxes();
   struct Gpu;
   Renderer& r_;
   rhi::BindGroupLayoutHandle traceLayout_, rasterLayout_;
   rhi::PipelineHandle pipelines_[2]; // [capture]
-  rhi::BufferHandle nodes_, members_, table_, tris_, verts_, list_;
+  rhi::BufferHandle nodes_, members_, table_, tris_, verts_, list_, boxes_;
   rhi::BindGroupHandle traceGroup_, rasterGroup_;
   Pack pack_;
   std::string packPath_, membersPath_;
@@ -115,7 +123,7 @@ private:
   bool refitBusy_ = false;
   std::vector<u32> modelVertexOffset_, modelVertexCount_;
   std::vector<std::pair<u32, u32>> staticRanges_, actorRanges_; // per model: (first list entry, count)
-  u64 version_ = 0;
+  u64 version_ = 0, boxesVersion_ = 0;
   gpu::CrowdData data_{};
 };
 

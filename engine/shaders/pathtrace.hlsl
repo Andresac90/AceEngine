@@ -1,6 +1,7 @@
-// Path-traced scene pass. A fragment shader walks a software BVH, so it runs on
-// every backend and device without ray-tracing hardware; pixel-art resolutions
-// keep the ray count tiny. Output matches the raster pass: linear HDR color in
+// Path-traced scene pass. A fragment shader traces the rays: by walking a BVH
+// in software (this file), which runs on every backend and device, or with the
+// GPU's ray-tracing hardware (pathtrace_hw.hlsl compiles this file with
+// ACE_HARDWARE_RAYS; see trace()). Pixel-art resolutions keep the ray count tiny. Output matches the raster pass: linear HDR color in
 // target 0 (alpha = accumulation blend weight) and normal/depth in target 1.
 //
 // It follows the same pixel-art rules as mesh.hlsl: unfiltered textures (from
@@ -236,6 +237,9 @@ bool traceMember(uint mi, float3 origin, float3 dir, uint rayFlags, inout Hit hi
   return found;
 }
 
+#ifndef ACE_HARDWARE_RAYS
+// Software ray tracing: a BVH walk in this shader, on any GPU.
+
 // Both top levels: seated people (built once over pose-conservative boxes)
 // and the moving actors (rebuilt every frame on the CPU).
 bool traceCrowd(float3 origin, float3 dir, uint rayFlags, inout Hit hit) {
@@ -346,6 +350,81 @@ bool trace(float3 origin, float3 dir, float tMax, uint rayFlags, out Hit hit) {
   if (traceCrowd(origin, dir, rayFlags, hit)) found = true;
   return found;
 }
+
+#else
+// Hardware ray tracing (compiled as pathtrace_hw): the GPU's ray-tracing units
+// find what a ray hits, and the shading above and below is the same as the
+// software walk's. The top level (PathTracer::buildAccelerationStructures)
+// holds up to four instances, each with InstanceID() = the index of its first
+// item, so an item is InstanceID() + PrimitiveIndex():
+//  - the scene's opaque triangles, and its sprite cards, whose transparent
+//    texels the shader rejects (indices into triangles[]);
+//  - the seated people's and the moving actors' boxes, one per person
+//    (indices into crowdMembers[]). The hardware only finds the boxes a ray
+//    passes; inside one, traceMember runs the same per-bone test as the
+//    software walk.
+[[vk::binding(6, 0)]] RaytracingAccelerationStructure sceneAccel : register(t6, space0);
+[[vk::binding(5, 1)]] StructuredBuffer<float> crowdBoxes : register(t5, space1); // per member: min xyz, max xyz
+
+bool trace(float3 origin, float3 dir, float tMax, uint rayFlags, out Hit hit) {
+  hit.t = tMax;
+  hit.tri = 0;
+  hit.u = 0;
+  hit.v = 0;
+  hit.member = kNoMember;
+  hit.bone = 0;
+  hit.crossedCrowd = false;
+  RayDesc ray;
+  ray.Origin = origin;
+  ray.Direction = dir;
+  ray.TMin = 1e-4; // as the software walk: hits closer than this are the surface the ray left
+  ray.TMax = tMax;
+  RayQuery<RAY_FLAG_NONE> q;
+  q.TraceRayInline(sceneAccel, (rayFlags & kRayAnyHit) != 0 ? RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH : RAY_FLAG_NONE, 0xFF, ray);
+  Hit person = hit; // the nearest person found so far
+  float3 invDir = 1.0 / dir;
+  while (q.Proceed()) {
+    float closest = q.CommittedStatus() == COMMITTED_NOTHING ? tMax : q.CommittedRayT();
+    if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+      // A sprite card: transparent texels let the ray through.
+      if ((rayFlags & kRaySkipSprites) != 0) continue;
+      Triangle tri = triangles[q.CandidateInstanceID() + q.CandidatePrimitiveIndex()];
+      float2 uv = q.CandidateTriangleBarycentrics();
+      if (texelColor(tri, texelAt(tri, origin + dir * q.CandidateTriangleRayT(), uv.x, uv.y)).a >= 0.5) q.CommitNonOpaqueTriangleHit();
+      continue;
+    }
+    // A crowd person's box.
+    uint mi = q.CandidateInstanceID() + q.CandidatePrimitiveIndex();
+    if ((rayFlags & kRayTrackCrowd) != 0) {
+      uint b = mi * 6u;
+      float3 lo = float3(crowdBoxes[b], crowdBoxes[b + 1u], crowdBoxes[b + 2u]);
+      float3 hi = float3(crowdBoxes[b + 3u], crowdBoxes[b + 4u], crowdBoxes[b + 5u]);
+      if (boxEntry(origin, invDir, lo, hi, closest) < kMissed) hit.crossedCrowd = true; // this person's box lies in front of the closest hit so far
+    }
+    Hit h = person;
+    h.t = closest;
+    if (traceMember(mi, origin, dir, rayFlags, h)) {
+      person = h;
+      q.CommitProceduralPrimitiveHit(h.t);
+    }
+  }
+  if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+    hit.t = q.CommittedRayT();
+    hit.tri = q.CommittedInstanceID() + q.CommittedPrimitiveIndex();
+    float2 uv = q.CommittedTriangleBarycentrics();
+    hit.u = uv.x;
+    hit.v = uv.y;
+    return true;
+  }
+  if (q.CommittedStatus() == COMMITTED_PROCEDURAL_PRIMITIVE_HIT) {
+    bool crossed = hit.crossedCrowd;
+    hit = person;
+    hit.crossedCrowd = crossed;
+    return true;
+  }
+  return false;
+}
+#endif
 
 float3 shadingNormal(Triangle tri, Hit hit, float3 dir) {
   float3 n = normalize(tri.n0 * (1.0 - hit.u - hit.v) + tri.n1 * hit.u + tri.n2 * hit.v);

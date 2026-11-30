@@ -1,5 +1,7 @@
 // CPU side of the path tracer: flattens the scene's meshes into world-space
-// triangles, builds a BVH over them and uploads both for pathtrace.hlsl.
+// triangles and uploads them for pathtrace.hlsl, with either a BVH the shader
+// walks in software or, on GPUs with ray-tracing hardware, acceleration
+// structures the hardware traces (pathtrace_hw).
 #pragma once
 #include "render/renderer.h"
 #include <unordered_map>
@@ -48,7 +50,21 @@ private:
                       u32& parity);
   void recordPasses(rhi::CommandList& cmd, const gpu::TraceData& d, const Target& target, Buffers& buf, u32 parity, bool denoise);
   void rebuild(Scene& scene, Assets& assets, vec3 cameraRight, vec3 cameraPosition);
+  void createSceneAccels(const std::vector<Triangle>& tris, u32 opaqueCount);
+  void buildAccelerationStructures(rhi::CommandList& cmd);
   Renderer& r_;
+  // Hardware ray tracing (the device has ray queries). triangles[] then lists
+  // the opaque triangles first and the sprite cards after them, each group in
+  // its own bottom level; the crowd's boxes are two more (seated, actors).
+  bool hardware_ = false;
+  rhi::BufferHandle cornerBuffer_; // 3 world-space corners per triangle: what the scene's bottom levels are built from
+  u64 cornerCapacity_ = 0;
+  rhi::AccelHandle opaqueAccel_, spriteAccel_, seatedAccel_, actorAccel_, topLevel_;
+  u32 opaqueTriangles_ = 0;
+  bool sceneAccelDirty_ = false;           // the scene's bottom levels need a build
+  u32 crowdBoxesId_ = 0, seatedCount_ = 0; // what the crowd's bottom levels were created for
+  u64 seatedVersion_ = ~0ull, actorsFrame_ = ~0ull;
+  u64 topLevelSet_ = 0;                    // which bottom levels the top level was last built over
   rhi::BindGroupLayoutHandle layout_;
   rhi::BindGroupHandle group_;
   rhi::PipelineHandle pipelines_[2]; // [RGBA32F normal/depth]

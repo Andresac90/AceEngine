@@ -34,11 +34,19 @@ PathTracer::PathTracer(Renderer& renderer) : r_(renderer) {
   l.bindings[3] = BindingType::StorageBuffer;
   l.bindings[4] = BindingType::Texture;
   l.bindings[5] = BindingType::Texture;
+  // With ray-tracing hardware the shader traces against a top level
+  // (pathtrace_hw), else it walks the BVH in nodes[] (pathtrace).
+  hardware_ = dev.supportsRayQueries();
+  if (hardware_) {
+    l.bindings[6] = BindingType::AccelerationStructure;
+    topLevel_ = dev.createAccel({.maxInstances = 4, .name = "path tracer top level"});
+  }
   layout_ = dev.createBindGroupLayout(l);
+  const char* shader = hardware_ ? "pathtrace_hw" : "pathtrace";
   PipelineDesc p;
-  p.name = "pathtrace";
-  p.vertexShader = r_.loadShader("pathtrace", ShaderStage::Vertex);
-  p.fragmentShader = r_.loadShader("pathtrace", ShaderStage::Fragment);
+  p.name = shader;
+  p.vertexShader = r_.loadShader(shader, ShaderStage::Vertex);
+  p.fragmentShader = r_.loadShader(shader, ShaderStage::Fragment);
   BindGroupLayoutDesc rl;
   rl.bindings[0] = rl.bindings[1] = rl.bindings[2] = BindingType::Texture; // last frame's light, normal/depth, glow
   reprojectLayout_ = dev.createBindGroupLayout(rl);
@@ -97,6 +105,9 @@ PathTracer::PathTracer(Renderer& renderer) : r_(renderer) {
 
 PathTracer::~PathTracer() {
   for (auto& [id, b] : buffers_) destroy(b);
+  Device& dev = r_.device();
+  for (AccelHandle a : {opaqueAccel_, spriteAccel_, seatedAccel_, actorAccel_, topLevel_}) dev.destroy(a);
+  dev.destroy(cornerBuffer_);
 }
 
 void PathTracer::destroy(Buffers& b) {
@@ -359,7 +370,14 @@ void PathTracer::rebuild(Scene& scene, Assets& assets, vec3 cameraRight, vec3 ca
   r_.device().writeTexture(atlas_, atlasPixels.data());
 
   std::vector<Node> nodes;
-  buildBvh(tris, nodes);
+  if (hardware_) {
+    // The hardware builds its own structure: only the opaque triangles have to
+    // come first, the sprite cards after them (two bottom levels).
+    std::stable_partition(tris.begin(), tris.end(), [](const Triangle& t) { return (t.flags & gpu::kTriSprite) == 0; });
+    nodes.push_back(Node{}); // unused, but buffers cannot be empty
+  } else {
+    buildBvh(tris, nodes);
+  }
   if (tris.empty()) tris.push_back(Triangle{});
 
   // Emissive triangles, by their final (post-BVH) index, for direct light
@@ -407,6 +425,97 @@ void PathTracer::rebuild(Scene& scene, Assets& assets, vec3 cameraRight, vec3 ca
     dev.destroy(group_); // recreated in render() against the new buffers
     group_ = {};
   }
+  if (hardware_) {
+    u32 opaque = (u32)std::count_if(tris.begin(), tris.end(), [](const Triangle& t) { return (t.flags & gpu::kTriSprite) == 0; });
+    createSceneAccels(tris, opaque);
+  }
+}
+
+// The scene's two bottom levels (opaque triangles, sprite cards), created for
+// the current triangle counts and built at the next buildAccelerationStructures.
+void PathTracer::createSceneAccels(const std::vector<Triangle>& tris, u32 opaqueCount) {
+  Device& dev = r_.device();
+  std::vector<vec3> corners;
+  corners.reserve(tris.size() * 3);
+  for (const Triangle& t : tris) corners.insert(corners.end(), {t.v0, t.v0 + t.e1, t.v0 + t.e2});
+  u64 bytes = corners.size() * sizeof(vec3);
+  if (bytes > cornerCapacity_) {
+    dev.destroy(cornerBuffer_);
+    cornerCapacity_ = bytes * 3 / 2;
+    cornerBuffer_ = dev.createBuffer({cornerCapacity_, BufferUsage_AccelInput, "path tracer triangle corners"});
+  }
+  dev.writeBuffer(cornerBuffer_, 0, corners.data(), bytes);
+  dev.destroy(opaqueAccel_);
+  dev.destroy(spriteAccel_);
+  opaqueAccel_ = spriteAccel_ = {};
+  opaqueTriangles_ = opaqueCount;
+  u32 spriteCount = (u32)tris.size() - opaqueCount;
+  if (opaqueCount > 0) {
+    AccelDesc d{.geometryCount = 1, .name = "path tracer opaque triangles"};
+    d.geometries[0] = {cornerBuffer_, 0, opaqueCount};
+    opaqueAccel_ = dev.createAccel(d);
+  }
+  if (spriteCount > 0) {
+    AccelDesc d{.geometryCount = 1, .name = "path tracer sprites"};
+    d.geometries[0] = {cornerBuffer_, (u64)opaqueCount * 3 * sizeof(vec3), spriteCount, false, false}; // not opaque: the shader tests the texels
+    spriteAccel_ = dev.createAccel(d);
+  }
+  sceneAccelDirty_ = true;
+}
+
+// Builds what changed and the top level over it. The scene's bottom levels
+// change with the scene, the seated crowd's with its boxes (a load, or a refit
+// during an event), the actors' every frame. The crowd's bottom levels are
+// re-created when a crowd loads (a new boxes buffer, a new count).
+void PathTracer::buildAccelerationStructures(CommandList& cmd) {
+  Device& dev = r_.device();
+  CrowdRenderer& crowd = r_.crowd();
+  bool changed = false;
+  if (sceneAccelDirty_) {
+    if (opaqueAccel_) cmd.buildAccel(opaqueAccel_);
+    if (spriteAccel_) cmd.buildAccel(spriteAccel_);
+    sceneAccelDirty_ = false;
+    changed = true;
+  }
+  u32 seated = crowd.active() ? crowd.seatedPeople() : 0;
+  if (crowd.active() && (crowd.boxes().id != crowdBoxesId_ || seated != seatedCount_)) {
+    dev.destroy(seatedAccel_);
+    dev.destroy(actorAccel_);
+    seatedAccel_ = {};
+    if (seated > 0) {
+      AccelDesc d{.geometryCount = 1, .name = "crowd seated people"};
+      d.geometries[0] = {crowd.boxes(), 0, seated, true, false};
+      seatedAccel_ = dev.createAccel(d);
+    }
+    AccelDesc d{.geometryCount = 1, .name = "crowd actors"};
+    d.geometries[0] = {crowd.boxes(), (u64)seated * sizeof(Aabb), CrowdRenderer::kMaxActors, true, false};
+    actorAccel_ = dev.createAccel(d);
+    crowdBoxesId_ = crowd.boxes().id;
+    seatedCount_ = seated;
+    seatedVersion_ = ~0ull;
+  }
+  if (seatedAccel_ && crowd.boxesVersion() != seatedVersion_) {
+    cmd.buildAccel(seatedAccel_);
+    seatedVersion_ = crowd.boxesVersion();
+    changed = true;
+  }
+  bool actors = crowd.active() && crowd.actors() > 0 && actorAccel_;
+  if (actors && r_.frameIndex() != actorsFrame_) {
+    cmd.buildAccel(actorAccel_);
+    actorsFrame_ = r_.frameIndex();
+    changed = true;
+  }
+  // The top level: rebuilt when a bottom level was (its contents moved) or the set of instances changed.
+  AccelInstance instances[4];
+  u32 count = 0;
+  if (opaqueAccel_) instances[count++] = {.bottom = opaqueAccel_, .id = 0};
+  if (spriteAccel_) instances[count++] = {.bottom = spriteAccel_, .id = opaqueTriangles_};
+  if (crowd.active() && seatedAccel_) instances[count++] = {.bottom = seatedAccel_, .id = 0};
+  if (actors) instances[count++] = {.bottom = actorAccel_, .id = seated};
+  u64 set = 0;
+  for (u32 i = 0; i < count; i++) set = set * 31 + instances[i].bottom.id + 1;
+  if (changed || set != topLevelSet_) cmd.buildAccel(topLevel_, {instances, count});
+  topLevelSet_ = set;
 }
 
 // One path-traced frame into `target`, in five steps:
@@ -417,6 +526,7 @@ void PathTracer::render(CommandList& cmd, Scene& scene, Assets& assets, const ma
   vec3 cameraRight, cameraPosition;
   spriteCamera(scene, target, cameraRight, cameraPosition);
   updateBvh(scene, assets, cameraRight, cameraPosition);
+  if (hardware_) buildAccelerationStructures(cmd);
   const Texture* palette = assets.texture(scene.settings.palette); // white 1x1 when unset
   bindScene(palette);
   TraceData d = frameData(scene, view, proj, target, cameraPosition);
@@ -493,6 +603,7 @@ void PathTracer::bindScene(const Texture* palette) {
     g.entries[3].buffer = lightBuffer_;
     g.entries[4].texture = atlas_;
     g.entries[5].texture = palette->handle;
+    g.entries[6].accel = topLevel_; // hardware rays only (null otherwise)
     group_ = dev.createBindGroup(g);
     paletteId_ = palette->handle.id;
   }
