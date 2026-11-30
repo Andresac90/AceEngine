@@ -161,6 +161,9 @@ private:
   std::string brushTexture_;
   vec3 brushSize_{1.0f};  // world units; 0.25 = 4 texels at 16 texels per unit
   bool gizmoWasUsing_ = false;
+  // Delete/Duplicate asked for while drawing (menus, hierarchy, shortcuts),
+  // applied in buildUi after the panels so no list is changed mid-iteration.
+  bool deleteRequest_ = false, duplicateRequest_ = false;
   bool playing_ = false;
   bool paused_ = false; // play mode with scripts stopped (F6)
   bool dirty_ = false;

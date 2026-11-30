@@ -320,7 +320,29 @@ add one `makeType` entry.** Nothing else is needed for it to save, load and be
 editable. Loading is tolerant by design (unknown/mistyped keys keep defaults).
 Parents are saved as indices into the entity array.
 
-### Editor (`editor/editor.cpp`)
+### Editor (`editor/`)
+
+One `Editor` class (`editor.h`), its member functions split by what they own,
+so each file is one panel or one job:
+
+```
+editor.cpp               core: construction, the frame (buildUi, render, shortcuts),
+                         documents (undo, open/save, play mode), selection
+viewport.cpp             picking/raycasts, build mode, asset drops, tool rail, gizmo
+external_tools.cpp       app export thread, open in code editor, Lua script templates
+autotest.cpp             --autotest: scripted clicks and the checks
+widgets.h                small widgets and constants several panels share (editor-only)
+panels/top_bar.cpp       menus, play controls, Save As, status bar
+panels/scene_panel.cpp   hierarchy tree
+panels/inspector_panel.cpp, render_settings_panel.cpp, palette_panel.cpp   right card tabs
+panels/assets_drawer.cpp Assets browser and Console
+panels/command_palette.cpp  Cmd/Ctrl+K
+```
+
+A new panel is a new `panels/<name>.cpp` plus its `draw...` declaration in
+`editor.h`. They stay member functions rather than separate classes because
+they all read the same state (selection, scene, undo); splitting the class
+would mean passing that state around for no gain yet.
 
 Dear ImGui drawn through the RHI by `editor/imgui_rhi.cpp`, so it works on
 any backend. Docking is off: the layout is fixed (cards placed each frame from

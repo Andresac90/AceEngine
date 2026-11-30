@@ -262,7 +262,7 @@ engine/scene     entities, components, reflection, serialization
 engine/script    Lua bindings
 engine/assets    meshes and textures
 engine/platform  window, input, timing (SDL3: windowing and input only, never rendering)
-editor/          level editor (Dear ImGui, drawn through the RHI)
+editor/          level editor (Dear ImGui, drawn through the RHI); one file per panel in editor/panels
 player/          game runtime executable
 projects/        samples: pixel_demo (village), forest (first-person open world), arena (crowd showcase)
 tests/           unit tests

@@ -1,4 +1,7 @@
-add_executable(ace_editor main.cpp editor.cpp imgui_rhi.cpp projects.cpp theme.cpp)
+add_executable(ace_editor main.cpp editor.cpp external_tools.cpp viewport.cpp autotest.cpp
+  panels/top_bar.cpp panels/scene_panel.cpp panels/inspector_panel.cpp panels/render_settings_panel.cpp
+  panels/palette_panel.cpp panels/assets_drawer.cpp panels/command_palette.cpp
+  imgui_rhi.cpp projects.cpp theme.cpp)
 # Editor fonts ship with Dear ImGui (Karla: SIL OFL 1.1, Cousine: Apache 2.0);
 # they go to ace_data/fonts, which the export scripts copy with the shaders.
 file(COPY ${imgui_SOURCE_DIR}/misc/fonts/Karla-Regular.ttf ${imgui_SOURCE_DIR}/misc/fonts/Cousine-Regular.ttf
