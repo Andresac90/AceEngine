@@ -518,8 +518,8 @@ void Renderer::drawTexts(CommandList& cmd, std::span<const TextDraw> texts, Form
     uiVertices_ = device_.createBuffer({uiCapacity_, BufferUsage_Vertex, "ui text"});
   }
   device_.writeBuffer(uiVertices_, 0, verts.data(), bytes);
-  vec4 st(2.0f / (f32)width, -2.0f / (f32)height, -1.0f, 1.0f); // pixels -> clip space, +Y up
-  u32 offset = pushUniform(&st, sizeof(st));
+  gpu::UiData ui{vec2(2.0f / (f32)width, -2.0f / (f32)height), vec2(-1.0f, 1.0f)}; // pixels -> clip space, +Y up
+  u32 offset = pushUniform(&ui, sizeof(ui));
   cmd.setPipeline(pipeline);
   cmd.setBindGroup(0, drawGroup_, {&offset, 1});
   cmd.setBindGroup(1, materialGroup(&font_));

@@ -12,21 +12,8 @@ constexpr Format kAtlasNormalDepth = Format::RGBA32F; // splats are placed from 
 constexpr f32 kNear = 0.05f, kFar = 800.0f; // far enough for open-world vistas
 constexpr f32 kFadeSeconds = 0.35f; // grid probe crossfade after crossing a cell
 
-struct PostData {
-  vec4 info; // x: face size, y: outline strength, z: highlight strength, w: outlines on
-  vec4 tone; // x: exposure, y: palette colors, z: dither
-  vec4 palette[64];
-  vec4 forward[6], right[6], up[6];
-  Atmosphere atmosphere;
-};
-struct SplatData {
-  mat4 viewProj, view;
-  vec4 origin; // xyz: probe origin, w: face size
-  vec4 forward[6], right[6], up[6];
-  vec4 camera;
-  vec4 params; // x: quad half-size scale, y: push away from the camera (fraction of the distance), z: dither threshold, w: 1 = keep texels below it, -1 = keep texels above it, 0 = keep all
-  vec4 face;   // x: which cube face this draw covers, y: 1 = corners stay on their rays (eye probe)
-};
+using gpu::ProbePostData;
+using gpu::SplatData;
 } // namespace
 
 TexelSplatter::Face TexelSplatter::face(int i) {
@@ -133,7 +120,7 @@ void TexelSplatter::ensureProbes(u32 n) {
     BindGroupDesc g;
     g.layout = postLayout_;
     g.entries[0].buffer = r_.uniformBuffer();
-    g.entries[0].size = sizeof(PostData);
+    g.entries[0].size = sizeof(ProbePostData);
     g.entries[1].texture = p.color;
     g.entries[2].texture = p.normalDepth;
     p.postGroup = dev.createBindGroup(g);
@@ -224,14 +211,17 @@ void TexelSplatter::render(CommandList& cmd, Scene& scene, Assets& assets, const
   }
 
   // 2. per-texel post: outlines, tone, palette (dither anchored to texels)
-  PostData post{};
-  post.info = vec4((f32)n, s.outlineStrength, s.highlightStrength, s.outlines ? 1.0f : 0.0f);
-  post.tone = vec4(s.exposure, (f32)r_.paletteColors(scene, assets, post.palette), s.dither, 0.0f);
+  ProbePostData post{};
+  post.faceSize = n;
+  post.outlineStrength = s.outlineStrength;
+  post.highlightStrength = s.highlightStrength;
+  post.outlinesOn = s.outlines;
+  post.exposure = s.exposure;
+  post.paletteColorCount = (u32)r_.paletteColors(scene, assets, post.palette);
+  post.ditherAmount = s.dither;
   for (int f = 0; f < 6; f++) {
     Face fc = face(f);
-    post.forward[f] = vec4(fc.forward, 0);
-    post.right[f] = vec4(fc.right, 0);
-    post.up[f] = vec4(fc.up, 0);
+    post.faces[f] = {fc.forward, 0, fc.right, 0, fc.up};
   }
   post.atmosphere = makeAtmosphere(scene, r_.time());
   u32 postOffset = r_.pushUniform(&post, sizeof(post));
@@ -268,20 +258,23 @@ void TexelSplatter::render(CommandList& cmd, Scene& scene, Assets& assets, const
     SplatData d{};
     d.viewProj = proj * view;
     d.view = view;
-    d.origin = vec4(origins[pi], (f32)n);
+    d.probeOrigin = origins[pi];
+    d.faceSize = n;
     for (int f = 0; f < 6; f++) {
       Face fc = face(f);
-      d.forward[f] = vec4(fc.forward, 0);
-      d.right[f] = vec4(fc.right, 0);
-      d.up[f] = vec4(fc.up, 0);
+      d.faces[f] = {fc.forward, 0, fc.right, 0, fc.up};
     }
     // A hair larger than a texel: no cracks from rounding. During a crossfade the
     // new grid probe keeps texels whose dither value is below the fade, the old one the rest.
-    d.camera = vec4(cameraPos, 0.0f);
-    d.params = vec4(1.02f, pi == 1 ? 0.01f : (pi == 2 ? 0.003f : 0.0f), fade_, !fading ? 0.0f : (pi == 0 ? 1.0f : (pi == 2 ? -1.0f : 0.0f)));
+    d.cameraPosition = cameraPos;
+    d.squareScale = 1.02f;
+    d.pushAway = pi == 1 ? 0.01f : (pi == 2 ? 0.003f : 0.0f);
+    d.ditherThreshold = fade_;
+    d.keepTexels = !fading ? 0 : (pi == 0 ? 1 : (pi == 2 ? -1 : 0));
     for (int f = 0; f < 6; f++) {
       if (!(masks[pi] & (1u << f))) continue;
-      d.face = vec4((f32)f, pi == 1 ? 1.0f : 0.0f, 0, 0);
+      d.faceIndex = (u32)f;
+      d.eyeProbe = pi == 1;
       u32 offset = r_.pushUniform(&d, sizeof(d));
       cmd.setBindGroup(0, probes_[pi].splatGroup, {&offset, 1});
       cmd.draw(6 * n * n); // n x n texels x 6 vertices; empty texels collapse

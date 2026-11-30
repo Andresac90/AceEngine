@@ -1,4 +1,5 @@
 #include "imgui_rhi.h"
+#include "shaders/shader_types.h"
 
 namespace ace {
 
@@ -85,8 +86,8 @@ void ImGuiRhi::render(CommandList& cmd, ImDrawData* data) {
 
   // Map ImGui's top-left pixel coordinates to clip space (+Y up).
   f32 sx = 2.0f / data->DisplaySize.x, sy = -2.0f / data->DisplaySize.y;
-  f32 st[4] = {sx, sy, -1.0f - data->DisplayPos.x * sx, 1.0f - data->DisplayPos.y * sy};
-  device_.writeBuffer(ubo_, 0, st, sizeof(st));
+  gpu::UiData ui{vec2(sx, sy), vec2(-1.0f - data->DisplayPos.x * sx, 1.0f - data->DisplayPos.y * sy)};
+  device_.writeBuffer(ubo_, 0, &ui, sizeof(ui));
 
   cmd.setViewport(0, 0, fbW, fbH);
   cmd.setPipeline(pipeline_);

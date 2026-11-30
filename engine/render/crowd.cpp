@@ -9,13 +9,9 @@ using json = nlohmann::json;
 
 namespace {
 using GpuMember = CrowdRenderer::GpuMember;
-struct GpuTri { // CrowdTri in pathtrace.hlsl
-  vec4 v0, e1, e2, n0, n1, n2;
-};
-struct DrawData { // CrowdDraw in crowd.hlsl
-  vec4 time, counts, events[3], wave, bounds;
-  vec4 info; // x: first list entry, y: first vertex of the model, z: vertices per person
-};
+using gpu::CrowdDraw;
+using gpu::CrowdTriangle;
+using gpu::CrowdVertex;
 
 constexpr f32 kBlendMargin = 0.05f; // metres; see the bounds in parsePack
 
@@ -23,8 +19,8 @@ constexpr f32 kBlendMargin = 0.05f; // metres; see the bounds in parsePack
 Aabb placeBox(const Aabb& box, const GpuMember& m) {
   Aabb b;
   for (int c = 0; c < 8; c++) {
-    vec3 p = vec3(c & 1 ? box.max.x : box.min.x, c & 2 ? box.max.y : box.min.y, c & 4 ? box.max.z : box.min.z) * m.posScale.w;
-    b.grow(vec3(m.facing.x * p.x + m.facing.y * p.z, p.y, -m.facing.y * p.x + m.facing.x * p.z) + vec3(m.posScale));
+    vec3 p = vec3(c & 1 ? box.max.x : box.min.x, c & 2 ? box.max.y : box.min.y, c & 4 ? box.max.z : box.min.z) * m.scale;
+    b.grow(vec3(m.cosYaw * p.x + m.sinYaw * p.z, p.y, -m.sinYaw * p.x + m.cosYaw * p.z) + m.feet);
   }
   return b;
 }
@@ -60,8 +56,8 @@ void CrowdRenderer::buildBoxBvh(const std::vector<Aabb>& boxes, std::vector<u32>
       box.grow(boxes[order[i]].min), box.grow(boxes[order[i]].max);
       cbox.grow(centre(order[i]));
     }
-    nodes[r.node].min = box.min;
-    nodes[r.node].max = box.max;
+    nodes[r.node].boxMin = box.min;
+    nodes[r.node].boxMax = box.max;
     if (r.count <= maxLeaf) {
       nodes[r.node].leftFirst = r.first;
       nodes[r.node].count = r.count;
@@ -298,7 +294,7 @@ void CrowdRenderer::createGroups() {
   BindGroupDesc g;
   g.layout = traceLayout_;
   g.entries[0].buffer = r_.uniformBuffer();
-  g.entries[0].size = sizeof(Data);
+  g.entries[0].size = sizeof(gpu::CrowdData);
   g.entries[1].buffer = nodes_;
   g.entries[2].buffer = members_;
   g.entries[3].buffer = table_;
@@ -307,7 +303,7 @@ void CrowdRenderer::createGroups() {
   BindGroupDesc rg;
   rg.layout = rasterLayout_;
   rg.entries[0].buffer = r_.uniformBuffer();
-  rg.entries[0].size = sizeof(DrawData);
+  rg.entries[0].size = sizeof(CrowdDraw);
   rg.entries[1].buffer = list_;
   rg.entries[2].buffer = members_;
   rg.entries[3].buffer = table_;
@@ -348,11 +344,21 @@ bool CrowdRenderer::load(Scene& scene, Assets& assets, const Crowd& crowd) {
     if (model >= modelCount || clip >= clipCount) continue; // trust boundary: skip bad rows
     f32 yaw = glm::radians(f(3)), scale = glm::clamp(f(4), 0.1f, 10.0f);
     GpuMember m{};
-    m.posScale = vec4(f(0), f(1), f(2), scale);
-    m.facing = vec4(cosf(yaw), sinf(yaw), f(10), (f32)(members.size() & 0xFFFFFF));
-    m.anim = vec4((f32)clip, f(8), f(9), (f32)model);
-    for (int k = 0; k < 3; k++) m.colors[k] = (u32)std::max(f(11 + k), 0.0f) & 0xFFFFFF; // 24-bit values are exact in a float
-    m.colors[3] = (u32)glm::clamp((int)f(6), 0, 2);
+    m.feet = vec3(f(0), f(1), f(2));
+    m.scale = scale;
+    m.cosYaw = cosf(yaw);
+    m.sinYaw = sinf(yaw);
+    m.waveDelay = f(10);
+    m.seed = (u32)(members.size() & 0xFFFFFF);
+    m.idleClip = clip;
+    m.speed = f(8);
+    m.phase = f(9);
+    m.model = model;
+    // 24-bit values are exact in the float the JSON number was read into
+    m.primaryColor = (u32)std::max(f(11), 0.0f) & 0xFFFFFF;
+    m.secondaryColor = (u32)std::max(f(12), 0.0f) & 0xFFFFFF;
+    m.accentColor = (u32)std::max(f(13), 0.0f) & 0xFFFFFF;
+    m.team = (u32)glm::clamp((int)f(6), 0, 2);
     members.push_back(m);
     boxes.push_back(placeBox(pack_.models[model].pairBounds[clip * clipCount + clip], m)); // idle clip only
   }
@@ -378,39 +384,34 @@ bool CrowdRenderer::load(Scene& scene, Assets& assets, const Crowd& crowd) {
   std::vector<vec4> table((size_t)modelCount * clipCount); // clip headers first
   partHeaderBase_ = (u32)table.size();
   table.resize(table.size() + (size_t)modelCount * kBones, vec4(0.0f)); // per part: x (bits) root node, y 1 = exists
-  modelHeaderBase_ = (u32)table.size();
-  table.resize(table.size() + modelCount, vec4(0.0f));
-  std::vector<GpuTri> tris;
-  std::vector<vec4> verts; // raster: per vertex (rest position, bone), (normal, color code), (face normal)
+  std::vector<CrowdTriangle> tris;
+  std::vector<CrowdVertex> verts; // raster pass
   modelVertexOffset_.assign(modelCount, 0);
   modelVertexCount_.assign(modelCount, 0);
   for (u32 mi = 0; mi < modelCount; mi++) {
     const Pack::Model& model = pack_.models[mi];
-    modelVertexOffset_[mi] = (u32)verts.size() / 3;
+    modelVertexOffset_[mi] = (u32)verts.size();
     for (u32 bone = 0; bone < kBones; bone++) {
-      std::vector<GpuTri> boneTris;
+      std::vector<CrowdTriangle> boneTris;
       std::vector<Aabb> triBoxes;
       for (const Pack::Part& part : model.parts) {
         if (part.bone != bone) continue;
         for (size_t t = 0; t < part.colors.size(); t++) {
           vec3 a = part.positions[t * 3], b = part.positions[t * 3 + 1], c = part.positions[t * 3 + 2];
-          GpuTri g;
-          g.v0 = vec4(a, part.colors[t]);
-          g.e1 = vec4(b - a, 0);
-          g.e2 = vec4(c - a, 0);
-          g.n0 = vec4(part.normals[t * 3], 0);
-          g.n1 = vec4(part.normals[t * 3 + 1], 0);
-          g.n2 = vec4(part.normals[t * 3 + 2], 0);
+          CrowdTriangle g{};
+          g.v0 = a;
+          g.colorCode = part.colors[t];
+          g.e1 = b - a;
+          g.e2 = c - a;
+          g.n0 = part.normals[t * 3];
+          g.n1 = part.normals[t * 3 + 1];
+          g.n2 = part.normals[t * 3 + 2];
           boneTris.push_back(g);
           Aabb box;
           box.grow(a), box.grow(b), box.grow(c);
           triBoxes.push_back(box);
           vec3 face = glm::cross(b - a, c - a); // picks the texel grid's axis, as in the path tracer
-          for (int k = 0; k < 3; k++) {
-            verts.push_back(vec4(part.positions[t * 3 + k], (f32)bone));
-            verts.push_back(vec4(part.normals[t * 3 + k], part.colors[t]));
-            verts.push_back(vec4(face, 0));
-          }
+          for (int k = 0; k < 3; k++) verts.push_back({part.positions[t * 3 + k], bone, part.normals[t * 3 + k], part.colors[t], face});
         }
       }
       if (boneTris.empty()) continue;
@@ -427,8 +428,7 @@ bool CrowdRenderer::load(Scene& scene, Assets& assets, const Crowd& crowd) {
       memcpy(&table[at].x, &nodeBase, sizeof(u32));
       table[at].y = 1.0f;
     }
-    modelVertexCount_[mi] = (u32)verts.size() / 3 - modelVertexOffset_[mi];
-    table[modelHeaderBase_ + mi] = vec4((f32)modelVertexOffset_[mi], (f32)modelVertexCount_[mi], 0, 0);
+    modelVertexCount_[mi] = (u32)verts.size() - modelVertexOffset_[mi];
   }
   // Clip frames: per (model, clip, frame, bone) a quaternion, a translation and the part's box in that frame.
   for (u32 mi = 0; mi < modelCount; mi++) {
@@ -464,7 +464,7 @@ bool CrowdRenderer::load(Scene& scene, Assets& assets, const Crowd& crowd) {
   for (u32 mi = 0; mi < modelCount; mi++) {
     staticRanges_[mi].first = (u32)list.size();
     for (u32 i = 0; i < staticCount_; i++)
-      if ((u32)sorted[i].anim.w == mi) list.push_back(i);
+      if (sorted[i].model == mi) list.push_back(i);
     staticRanges_[mi].second = (u32)list.size() - staticRanges_[mi].first;
   }
   listStatic_ = (u32)list.size();
@@ -480,8 +480,8 @@ bool CrowdRenderer::load(Scene& scene, Assets& assets, const Crowd& crowd) {
   upload(nodes_, nodes.data(), nodes.size() * sizeof(Node), "crowd nodes");
   upload(members_, sorted.data(), sorted.size() * sizeof(GpuMember), "crowd members");
   upload(table_, table.data(), table.size() * sizeof(vec4), "crowd clips");
-  upload(tris_, tris.data(), tris.size() * sizeof(GpuTri), "crowd triangles");
-  upload(verts_, verts.data(), verts.size() * sizeof(vec4), "crowd vertices");
+  upload(tris_, tris.data(), tris.size() * sizeof(CrowdTriangle), "crowd triangles");
+  upload(verts_, verts.data(), verts.size() * sizeof(CrowdVertex), "crowd vertices");
   upload(list_, list.data(), list.size() * sizeof(u32), "crowd draw list");
   createGroups();
   version_++;
@@ -497,7 +497,7 @@ void CrowdRenderer::update(Scene& scene, Assets& assets, f64 seconds) {
   }
   if (!crowd) {
     memberCount_ = 0;
-    data_.time.y = 0.0f;
+    data_.present = 0;
     return;
   }
   if (crowd->pack != packPath_ || crowd->members != membersPath_) {
@@ -508,14 +508,14 @@ void CrowdRenderer::update(Scene& scene, Assets& assets, f64 seconds) {
   }
   if (pack_.models.empty()) {
     memberCount_ = 0;
-    data_.time.y = 0.0f;
+    data_.present = 0;
     return;
   }
   const u32 modelCount = (u32)pack_.models.size(), clipCount = (u32)pack_.clipNames.size();
-  auto clipIndex = [&](const std::string& name) -> f32 {
+  auto clipIndex = [&](const std::string& name) -> int {
     for (u32 i = 0; i < clipCount; i++)
-      if (pack_.clipNames[i] == name) return (f32)i;
-    return -1.0f;
+      if (pack_.clipNames[i] == name) return (int)i;
+    return -1;
   };
   for (Crowd::Event& ev : crowd->teams)
     if (ev.pending) {
@@ -530,24 +530,32 @@ void CrowdRenderer::update(Scene& scene, Assets& assets, f64 seconds) {
   f32 speed = std::max(crowd->speed, 0.0f);
   // Seconds can be large (a long session): keep the GPU's float time small
   // relative to the clip lengths by subtracting nothing here, but scale once.
-  data_.time = vec4((f32)(seconds * speed), 1.0f, (f32)partHeaderBase_, (f32)modelHeaderBase_);
-  data_.counts = vec4((f32)clipCount, -1.0f, (f32)pack_.fps, 0.25f);
+  data_.seconds = (f32)(seconds * speed);
+  data_.present = 1;
+  data_.partHeaderBase = partHeaderBase_;
+  data_.clipsPerModel = clipCount;
+  data_.dynamicRoot = -1; // set below when there are actors
+  data_.framesPerSecond = (f32)pack_.fps;
+  data_.blendSeconds = 0.25f;
+  data_.pairBoxBase = clipBoxBase_;
   for (int t = 0; t < 3; t++) {
     const Crowd::Event& ev = crowd->teams[t];
-    f32 clip = ev.clip.empty() ? -1.0f : clipIndex(ev.clip);
-    data_.events[t] = vec4(clip, (f32)(ev.start * speed), (f32)(ev.end * speed), 0);
+    data_.events[t] = {ev.clip.empty() ? -1 : clipIndex(ev.clip), (f32)(ev.start * speed), (f32)(ev.end * speed)};
   }
-  f32 waveClip = clipIndex("wave");
+  int waveClip = clipIndex("wave");
   f32 lap = 24.0f; // must match the delays written by the generator
-  data_.bounds = vec4(0, 0, (f32)clipBoxBase_, 0);
-  data_.wave = crowd->waveStart >= 0.0 && waveClip >= 0.0f ? vec4((f32)(crowd->waveStart * speed), lap, (f32)crowd->waveLaps, waveClip) : vec4(-1.0f, lap, 0, 0);
+  bool waving = crowd->waveStart >= 0.0 && waveClip >= 0;
+  data_.waveStart = waving ? (f32)(crowd->waveStart * speed) : -1.0f;
+  data_.waveLapSeconds = lap;
+  data_.waveLaps = waving ? (f32)crowd->waveLaps : 0.0f;
+  data_.waveClip = waving ? (u32)waveClip : 0u;
 
   // Seated people: while an event or the wave runs, refit their top level
   // every frame to the clips each person can be showing right now; when it
   // is over, once more back to the idle boxes.
   bool busy = false;
-  for (int t = 0; t < 3; t++) busy |= data_.events[t].x >= 0.0f && seconds < crowd->teams[t].end + 1.0;
-  busy |= data_.wave.x >= 0.0f && seconds < crowd->waveStart + (crowd->waveLaps + 1) * lap + 3.0;
+  for (int t = 0; t < 3; t++) busy |= data_.events[t].clip >= 0 && seconds < crowd->teams[t].end + 1.0;
+  busy |= data_.waveStart >= 0.0f && seconds < crowd->waveStart + (crowd->waveLaps + 1) * lap + 3.0;
   if (busy || refitBusy_) refitStatic(busy);
   refitBusy_ = busy;
 
@@ -562,13 +570,19 @@ void CrowdRenderer::update(Scene& scene, Assets& assets, f64 seconds) {
     vec3 forward = -vec3(t.world[2]); // the entity faces its local -Z
     vec2 f = glm::length(vec2(forward.x, forward.z)) > 1e-6f ? glm::normalize(vec2(forward.x, forward.z)) : vec2(0, -1);
     GpuMember m{};
-    m.posScale = vec4(vec3(t.world[3]), std::max(scale, 0.01f));
-    m.facing = vec4(-f.y, -f.x, -1.0f, (f32)(1000000 + actors.size())); // local (0,0,-1) -> (f.x, f.y); never waves
-    m.anim = vec4((f32)clip, a.speed, 0.0f, (f32)model);
-    m.colors[0] = packRgb(a.primary);
-    m.colors[1] = packRgb(a.secondary);
-    m.colors[2] = packRgb(a.accent);
-    m.colors[3] = (u32)glm::clamp(a.team, 0, 2);
+    m.feet = vec3(t.world[3]);
+    m.scale = std::max(scale, 0.01f);
+    m.cosYaw = -f.y; // local (0,0,-1) -> (f.x, f.y)
+    m.sinYaw = -f.x;
+    m.waveDelay = -1.0f; // actors never join the wave
+    m.seed = (u32)(1000000 + actors.size());
+    m.idleClip = clip;
+    m.speed = a.speed;
+    m.model = model;
+    m.primaryColor = packRgb(a.primary);
+    m.secondaryColor = packRgb(a.secondary);
+    m.accentColor = packRgb(a.accent);
+    m.team = (u32)glm::clamp(a.team, 0, 2);
     actors.push_back(m);
     boxes.push_back(placeBox(pack_.models[model].bounds, m)); // rebuilt every frame anyway: always wide
   }
@@ -589,11 +603,11 @@ void CrowdRenderer::update(Scene& scene, Assets& assets, f64 seconds) {
     for (u32 mi = 0; mi < modelCount; mi++) {
       actorRanges_[mi].first = listStatic_ + (u32)list.size();
       for (u32 i = 0; i < actorCount_; i++)
-        if ((u32)sorted[i].anim.w == mi) list.push_back(staticCount_ + i);
+        if (sorted[i].model == mi) list.push_back(staticCount_ + i);
       actorRanges_[mi].second = listStatic_ + (u32)list.size() - actorRanges_[mi].first;
     }
     dev.writeBuffer(list_, (u64)listStatic_ * sizeof(u32), list.data(), list.size() * sizeof(u32));
-    data_.counts.y = (f32)dynamicNodeBase_;
+    data_.dynamicRoot = (int)dynamicNodeBase_;
   }
 }
 
@@ -606,30 +620,30 @@ static u32 pcgHash(u32 v) {
 
 // Mirror of crowdFrame in crowd.hlsli.
 u32 CrowdRenderer::frameAt(u32 clip, u32 frames, f32 seconds) const {
-  i32 f = (i32)floorf(seconds * data_.counts.z), n = (i32)frames;
+  i32 f = (i32)floorf(seconds * data_.framesPerSecond), n = (i32)frames;
   return (u32)(pack_.clipLoops[clip] ? ((f % n) + n) % n : glm::clamp(f, 0, n - 1));
 }
 
 // Mirror of crowdAnim in crowd.hlsli: the override clip a person blends in at
 // time `t`, its local time and its weight (0 = idle only).
 f32 CrowdRenderer::overrideAt(const GpuMember& m, f32 t, u32& clip, f32& clipSeconds) const {
-  clip = (u32)m.anim.x;
+  clip = m.idleClip;
   clipSeconds = 0.0f;
-  f32 fade = data_.counts.w, delay = (f32)(pcgHash((u32)m.facing.w) & 1023u) / 1023.0f * 0.6f;
-  const vec4& ev = data_.events[std::min(m.colors[3], 2u)];
+  f32 fade = data_.blendSeconds, delay = (f32)(pcgHash(m.seed) & 1023u) / 1023.0f * 0.6f;
+  const gpu::CrowdEvent& ev = data_.events[std::min(m.team, gpu::kTeamNeutral)];
   f32 w = 0.0f;
-  if (ev.x >= 0.0f) {
-    w = glm::clamp((t - ev.y - delay) / fade, 0.0f, 1.0f) * glm::clamp((ev.z + delay - t) / fade, 0.0f, 1.0f);
-    clip = (u32)ev.x;
-    clipSeconds = (t - ev.y - delay) * m.anim.y;
+  if (ev.clip >= 0) {
+    w = glm::clamp((t - ev.start - delay) / fade, 0.0f, 1.0f) * glm::clamp((ev.end + delay - t) / fade, 0.0f, 1.0f);
+    clip = (u32)ev.clip;
+    clipSeconds = (t - ev.start - delay) * m.speed;
   }
-  if (w <= 0.0f && data_.wave.x >= 0.0f && m.facing.z >= 0.0f) {
-    f32 s = t - data_.wave.x - m.facing.z, lap = floorf(s / data_.wave.y);
-    const auto& frames = pack_.models[(u32)m.anim.w].clips[(u32)data_.wave.w];
-    f32 len = (f32)frames.size() / data_.counts.z, local = s - lap * data_.wave.y;
-    if (lap >= 0.0f && lap < data_.wave.z && local < len) {
+  if (w <= 0.0f && data_.waveStart >= 0.0f && m.waveDelay >= 0.0f) {
+    f32 s = t - data_.waveStart - m.waveDelay, lap = floorf(s / data_.waveLapSeconds);
+    const auto& frames = pack_.models[m.model].clips[data_.waveClip];
+    f32 len = (f32)frames.size() / data_.framesPerSecond, local = s - lap * data_.waveLapSeconds;
+    if (lap >= 0.0f && lap < data_.waveLaps && local < len) {
       w = glm::clamp(local / 0.12f, 0.0f, 1.0f) * glm::clamp((len - local) / 0.12f, 0.0f, 1.0f);
-      clip = (u32)data_.wave.w;
+      clip = data_.waveClip;
       clipSeconds = local;
     }
   }
@@ -639,15 +653,15 @@ f32 CrowdRenderer::overrideAt(const GpuMember& m, f32 t, u32& clip, f32& clipSec
 void CrowdRenderer::refitStatic(bool busy) {
   if (staticNodes_.empty() || staticMembers_.empty()) return;
   const u32 clipCount = (u32)pack_.clipNames.size();
-  const f32 now = data_.time.x, margin = 0.05f; // the GPU computes in float: stay clear of boundaries
+  const f32 now = data_.seconds, margin = 0.05f; // the GPU computes in float: stay clear of boundaries
   for (size_t k = staticNodes_.size(); k-- > 0;) { // children always come after their parent
     Node& n = staticNodes_[k];
     Aabb b;
     if (n.count) {
       for (u32 i = n.leftFirst; i < n.leftFirst + n.count; i++) {
         const GpuMember& m = staticMembers_[i];
-        const Pack::Model& model = pack_.models[(u32)m.anim.w];
-        u32 a = (u32)m.anim.x;
+        const Pack::Model& model = pack_.models[m.model];
+        u32 a = m.idleClip;
         Aabb box;
         auto add = [&](u32 x, u32 y) { box.grow(model.pairBounds[x * clipCount + y].min), box.grow(model.pairBounds[x * clipCount + y].max); };
         if (!busy) {
@@ -662,7 +676,7 @@ void CrowdRenderer::refitStatic(bool busy) {
               const Aabb& f = model.frameBounds[c][frameAt(c, (u32)model.clips[c].size(), seconds)];
               box.grow(f.min), box.grow(f.max);
             };
-            if (w <= 0.0f) frameBox(a, t * m.anim.y + m.anim.z);
+            if (w <= 0.0f) frameBox(a, t * m.speed + m.phase);
             else if (w >= 1.0f) frameBox(clip, local);
             else add(a, clip);
           }
@@ -671,10 +685,10 @@ void CrowdRenderer::refitStatic(bool busy) {
         b.grow(placed.min), b.grow(placed.max);
       }
     } else {
-      for (u32 c : {n.leftFirst, n.leftFirst + 1}) b.grow(staticNodes_[c].min), b.grow(staticNodes_[c].max);
+      for (u32 c : {n.leftFirst, n.leftFirst + 1}) b.grow(staticNodes_[c].boxMin), b.grow(staticNodes_[c].boxMax);
     }
-    n.min = b.min;
-    n.max = b.max;
+    n.boxMin = b.min;
+    n.boxMax = b.max;
   }
   r_.device().writeBuffer(nodes_, 0, staticNodes_.data(), staticNodes_.size() * sizeof(Node));
 }
@@ -686,8 +700,7 @@ void CrowdRenderer::drawRaster(CommandList& cmd, BindGroupHandle frameGroup, u32
   for (u32 mi = 0; mi < (u32)pack_.models.size(); mi++) {
     for (const auto& range : {staticRanges_[mi], actorRanges_[mi]}) {
       if (range.second == 0 || modelVertexCount_[mi] == 0) continue;
-      DrawData d{data_.time, data_.counts, {data_.events[0], data_.events[1], data_.events[2]}, data_.wave, data_.bounds,
-                 vec4((f32)range.first, (f32)modelVertexOffset_[mi], (f32)modelVertexCount_[mi], 0)};
+      CrowdDraw d{data_, range.first, modelVertexOffset_[mi], modelVertexCount_[mi]};
       u32 offset = r_.pushUniform(&d, sizeof(d));
       cmd.setBindGroup(1, rasterGroup_, {&offset, 1});
       // No vertex buffer: vertex v of draw = person v / count, corner v % count (crowd.hlsl).

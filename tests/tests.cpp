@@ -319,19 +319,19 @@ static void testCrowd() {
     stack.pop_back();
     if (n.count == 0) {
       for (u32 c : {n.leftFirst, n.leftFirst + 1}) {
-        CHECK(glm::all(glm::greaterThanEqual(nodes[c].min, n.min)) && glm::all(glm::lessThanEqual(nodes[c].max, n.max)));
+        CHECK(glm::all(glm::greaterThanEqual(nodes[c].boxMin, n.boxMin)) && glm::all(glm::lessThanEqual(nodes[c].boxMax, n.boxMax)));
         stack.push_back(c);
       }
       continue;
     }
     CHECK(n.count == 1);
     const Aabb& b = boxes[order[n.leftFirst]];
-    CHECK(glm::all(glm::greaterThanEqual(b.min, n.min)) && glm::all(glm::lessThanEqual(b.max, n.max)));
+    CHECK(glm::all(glm::greaterThanEqual(b.min, n.boxMin)) && glm::all(glm::lessThanEqual(b.max, n.boxMax)));
     seen[order[n.leftFirst]]++;
   }
   CHECK(std::all_of(seen.begin(), seen.end(), [](int k) { return k == 1; }));
   CR::buildBoxBvh({}, order, nodes, 1);
-  CHECK(nodes.size() == 1 && nodes[0].min.x > nodes[0].max.x); // empty root: every ray misses
+  CHECK(nodes.size() == 1 && nodes[0].boxMin.x > nodes[0].boxMax.x); // empty root: every ray misses
 
   // Validation at the trust boundary.
   CR::Pack pack;

@@ -222,7 +222,152 @@ struct ComposeData {
   float padding0;
 };
 
+// ---------------------------------------------------------------- world pixels (probe_post.hlsl, texel_splat.hlsl)
+// A probe captures the scene into six square cube faces side by side (an
+// atlas faceSize*6 wide); each captured texel then becomes a small square in
+// the world (render/texel_splat.h).
+
+// The axes of one cube face, seen from the probe.
+struct CubeFace {
+  float3 forward; // through the face's centre (unit length)
+  float padding0;
+  float3 right;   // to the face's right edge (+1 in face coordinates)
+  float padding1;
+  float3 up;      // to the face's top edge
+  float padding2;
+};
+
+// Per-texel post pass over a probe atlas: haze, outlines, tone, palette.
+struct ProbePostData {
+  uint faceSize;           // texels per face side
+  float outlineStrength;
+  float highlightStrength;
+  uint outlinesOn;
+  float exposure;
+  uint paletteColorCount;  // 0 = no palette snap
+  float ditherAmount;
+  float padding0;
+  float4 palette[64];      // sRGB colors (rgb)
+  CubeFace faces[6];
+  Atmosphere atmosphere;
+};
+
+// One splat draw: every texel of one cube face of one probe.
+struct SplatData {
+  float4x4 viewProj;
+  float4x4 view;
+  float3 probeOrigin;
+  uint faceSize;
+  CubeFace faces[6];
+  float3 cameraPosition;
+  float padding0;
+  float squareScale;       // square half-size in texels; a hair over 1 so squares overlap (no cracks)
+  float pushAway;          // lower-priority probes move away from the camera by this fraction of the distance
+  float ditherThreshold;   // crossfade between two grid probes: 0..1
+  int keepTexels;          // +1 keep texels whose dither value is below the threshold, -1 above it, 0 all
+  uint faceIndex;          // which cube face this draw covers
+  uint eyeProbe;           // 1 = the probe at the camera: corners stay on their own rays
+  uint padding1, padding2;
+};
+
+// ---------------------------------------------------------------- screen-space UI (imgui.hlsl)
+
+// Maps pixel coordinates (top-left origin) to clip space: clip = pixel * scale + offset.
+struct UiData {
+  float2 scale;
+  float2 offset;
+};
+
+// ---------------------------------------------------------------- crowds (crowd.hlsli, crowd.hlsl, pathtrace.hlsl)
+// render/crowd.h explains the design. A person is a set of rigid parts, one per bone.
+
+static const uint kCrowdBones = 9;
+static const uint kTeamHome = 0, kTeamAway = 1, kTeamNeutral = 2;
+
+// One person (seated fan or moving actor).
+struct CrowdMember {
+  float3 feet;          // world position of the feet
+  float scale;          // uniform
+  float cosYaw;         // facing: rotation about +Y
+  float sinYaw;
+  float waveDelay;      // seconds after the wave starts that this seat rises; < 0 = never waves
+  uint seed;            // hashed for the reaction delay and the dither offset
+  uint idleClip;
+  float speed;          // animation speed multiplier
+  float phase;          // seconds added to the idle clip's time, so neighbours do not move in sync
+  uint model;           // which character model
+  uint primaryColor;    // 0xRRGGBB, sRGB
+  uint secondaryColor;
+  uint accentColor;
+  uint team;            // kTeamHome, kTeamAway or kTeamNeutral
+};
+
+// A team's reaction (a goal): the team plays `clip` between start and end.
+struct CrowdEvent {
+  int clip;             // < 0 = none
+  float start;          // crowd seconds
+  float end;
+  float padding0;
+};
+
+// Per frame, for the crowd shaders.
+struct CrowdData {
+  float seconds;        // crowd time (scaled by the crowd's speed)
+  uint present;         // 1 = the scene has a crowd
+  uint partHeaderBase;  // table: first part header (one per model and bone: rest-pose BVH root)
+  uint clipsPerModel;
+  int dynamicRoot;      // first node of the moving actors' top level; < 0 = no actors
+  float framesPerSecond;// of the baked clips
+  float blendSeconds;   // crossfade time into and out of an event clip
+  uint pairBoxBase;     // table: first per-(model, idle clip, override clip, bone) box
+  CrowdEvent events[3]; // per team
+  float waveStart;      // crowd seconds; < 0 = no wave
+  float waveLapSeconds; // one lap around the bowl
+  float waveLaps;
+  uint waveClip;
+};
+
+// Raster crowd pass: one draw per character model (crowd.hlsl).
+struct CrowdDraw {
+  CrowdData crowd;
+  uint firstListEntry;    // this draw's people: drawList[firstListEntry + vertex / verticesPerPerson]
+  uint firstVertex;       // the model's first vertex in the vertex buffer
+  uint verticesPerPerson; // the model's triangle corners
+  uint padding0;
+};
+
+// A model's triangle corner in rest pose (raster pass, vertex pulling).
+struct CrowdVertex {
+  float3 restPosition;
+  uint bone;
+  float3 normal;
+  float colorCode;      // see crowdColor: >= 0 a fixed 0xRRGGBB, -1/-2/-3 the person's colors
+  float3 faceNormal;    // picks the texel grid's axis for texel-space lighting
+  float padding0;
+};
+
+// A model's triangle in its part's rest space (path tracer).
+struct CrowdTriangle {
+  float3 v0;
+  float colorCode;
+  float3 e1;            // corner 1 - corner 0
+  float padding0;
+  float3 e2;            // corner 2 - corner 0
+  float padding1;
+  float3 n0;            // vertex normals
+  float padding2;
+  float3 n1;
+  float padding3;
+  float3 n2;
+  float padding4;
+};
+
 #ifdef __cplusplus
+static_assert(sizeof(CrowdMember) == 64 && sizeof(CrowdVertex) == 48 && sizeof(CrowdTriangle) == 96 && sizeof(CrowdData) % 16 == 0 &&
+                  sizeof(CrowdDraw) % 16 == 0,
+              "crowd element sizes the shaders rely on");
+static_assert(sizeof(CubeFace) == 48 && sizeof(ProbePostData) % 16 == 0 && sizeof(SplatData) % 16 == 0 && sizeof(UiData) == 16,
+              "world-pixel and UI constant buffers are whole 16-byte rows");
 static_assert(sizeof(PointLight) == 32 && sizeof(Atmosphere) == 96 && sizeof(Triangle) == 176 && sizeof(BvhNode) == 32 &&
                   sizeof(EmissiveTriangle) == 16,
               "element sizes the shaders rely on");

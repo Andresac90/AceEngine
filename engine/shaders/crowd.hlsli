@@ -10,22 +10,8 @@
 // tracer's acceleration structures never change while people move (see
 // render/crowd.h for why that is the whole trick).
 
-static const uint kCrowdBones = 9;
-
-struct CrowdMember {
-  float4 posScale; // xyz: feet position (world), w: uniform scale
-  float4 facing;   // x: cos(yaw), y: sin(yaw), z: stadium-wave delay in seconds (< 0: never waves), w: seed
-  float4 anim;     // x: idle clip, y: speed, z: phase (seconds), w: model
-  uint4 colors;    // xyz: primary, secondary, accent as 0xRRGGBB (sRGB), w: team (0 home, 1 away, 2 neutral)
-};
-
-struct CrowdData {
-  float4 time;      // x: seconds (scaled by the crowd's speed), y: 1 = a crowd is present, z: first part header, w: first model header
-  float4 counts;    // x: clips per model, y: dynamic TLAS root node (< 0: none), z: frames per second, w: blend seconds
-  float4 events[3]; // per team: x clip (< 0: none), y start, z end
-  float4 wave;      // x: start (< 0: none), y: seconds per lap, z: laps, w: wave clip
-  float4 bounds;    // z: first per-bone box, per (model, idle clip, override clip, bone): min, max
-};
+// The structs (CrowdMember, CrowdData, ...) are in shader_types.h.
+#include "shader_types.h"
 
 struct CrowdPose {
   float4 q; // rest -> character rotation
@@ -43,10 +29,10 @@ float3 quatRotate(float4 q, float3 v) {
 // frame (min, max), i.e. 4 float4s.
 // Offset of a clip's held frame (its bone 0) at `seconds`.
 uint crowdFrame(StructuredBuffer<float4> table, CrowdData c, uint model, uint clip, float seconds) {
-  float4 h = table[model * uint(c.counts.x) + clip];
+  float4 h = table[model * c.clipsPerModel + clip];
   int frames = int(h.y);
   // Stepped, not interpolated: pixel art animates on held frames.
-  int f = int(floor(seconds * c.counts.z));
+  int f = int(floor(seconds * c.framesPerSecond));
   f = h.z > 0.5 ? ((f % frames) + frames) % frames : clamp(f, 0, frames - 1);
   return uint(h.x) + uint(f) * kCrowdBones * 4u;
 }
@@ -59,11 +45,11 @@ CrowdPose crowdPoseAt(StructuredBuffer<float4> table, uint frame, uint bone) {
 }
 
 float crowdClipSeconds(StructuredBuffer<float4> table, CrowdData c, uint model, uint clip) {
-  return table[model * uint(c.counts.x) + clip].y / c.counts.z;
+  return table[model * c.clipsPerModel + clip].y / c.framesPerSecond;
 }
 
 // Reaction delay so a goal does not make 18,000 people jump on the same frame.
-float crowdDelay(CrowdMember m) { return float(pcgHash(uint(m.facing.w)) & 1023u) / 1023.0 * 0.6; }
+float crowdDelay(CrowdMember m) { return float(pcgHash(m.seed) & 1023u) / 1023.0 * 0.6; }
 
 // Which clips a person plays right now: the idle clip, plus at most one
 // override (the team's event, else the wave) blended in with `weight`.
@@ -76,29 +62,29 @@ struct CrowdAnim {
 
 CrowdAnim crowdAnim(StructuredBuffer<float4> table, CrowdData c, CrowdMember m) {
   CrowdAnim a;
-  a.model = uint(m.anim.w);
-  float now = c.time.x;
-  a.clipA = uint(m.anim.x);
-  a.timeA = now * m.anim.y + m.anim.z;
+  a.model = m.model;
+  float now = c.seconds;
+  a.clipA = m.idleClip;
+  a.timeA = now * m.speed + m.phase;
   a.weight = 0.0;
   a.clipB = 0;
   a.timeB = 0.0;
-  float fade = c.counts.w;
-  float4 ev = c.events[min(m.colors.w, 2u)];
-  if (ev.x >= 0.0) {
-    float start = ev.y + crowdDelay(m), end = ev.z + crowdDelay(m);
+  float fade = c.blendSeconds;
+  CrowdEvent ev = c.events[min(m.team, kTeamNeutral)];
+  if (ev.clip >= 0) {
+    float start = ev.start + crowdDelay(m), end = ev.end + crowdDelay(m);
     a.weight = saturate((now - start) / fade) * saturate((end - now) / fade);
-    a.timeB = (now - start) * m.anim.y;
-    a.clipB = uint(ev.x);
+    a.timeB = (now - start) * m.speed;
+    a.clipB = uint(ev.clip);
   }
-  if (a.weight <= 0.0 && c.wave.x >= 0.0 && m.facing.z >= 0.0) {
-    float s = now - c.wave.x - m.facing.z;
-    float lap = floor(s / c.wave.y);
-    float len = crowdClipSeconds(table, c, a.model, uint(c.wave.w));
-    float local = s - lap * c.wave.y;
-    if (lap >= 0.0 && lap < c.wave.z && local < len) {
+  if (a.weight <= 0.0 && c.waveStart >= 0.0 && m.waveDelay >= 0.0) {
+    float s = now - c.waveStart - m.waveDelay;
+    float lap = floor(s / c.waveLapSeconds);
+    float len = crowdClipSeconds(table, c, a.model, c.waveClip);
+    float local = s - lap * c.waveLapSeconds;
+    if (lap >= 0.0 && lap < c.waveLaps && local < len) {
       a.weight = saturate(local / 0.12) * saturate((len - local) / 0.12);
-      a.clipB = uint(c.wave.w);
+      a.clipB = c.waveClip;
       a.timeB = local;
     }
   }
@@ -124,20 +110,20 @@ CrowdPose crowdPose(StructuredBuffer<float4> table, CrowdData c, CrowdMember m, 
 
 // Character space -> world: turn by the yaw, scale, move to the feet position.
 float3 crowdToWorld(CrowdMember m, float3 p) {
-  p *= m.posScale.w;
-  return float3(m.facing.x * p.x + m.facing.y * p.z, p.y, -m.facing.y * p.x + m.facing.x * p.z) + m.posScale.xyz;
+  p *= m.scale;
+  return float3(m.cosYaw * p.x + m.sinYaw * p.z, p.y, -m.sinYaw * p.x + m.cosYaw * p.z) + m.feet;
 }
 float3 crowdDirToWorld(CrowdMember m, float3 d) {
-  return float3(m.facing.x * d.x + m.facing.y * d.z, d.y, -m.facing.y * d.x + m.facing.x * d.z);
+  return float3(m.cosYaw * d.x + m.sinYaw * d.z, d.y, -m.sinYaw * d.x + m.cosYaw * d.z);
 }
 // World -> character space for a direction (no scale: callers divide by it).
 float3 crowdDirToCharacter(CrowdMember m, float3 d) {
-  return float3(m.facing.x * d.x - m.facing.y * d.z, d.y, m.facing.y * d.x + m.facing.x * d.z);
+  return float3(m.cosYaw * d.x - m.sinYaw * d.z, d.y, m.sinYaw * d.x + m.cosYaw * d.z);
 }
 
 // A part's color code: >= 0 is a fixed 0xRRGGBB, -1/-2/-3 the person's
 // primary/secondary/accent. Returns linear color.
 float3 crowdColor(float code, CrowdMember m) {
-  uint rgb = code >= 0.0 ? uint(code) : (code > -1.5 ? m.colors.x : (code > -2.5 ? m.colors.y : m.colors.z));
+  uint rgb = code >= 0.0 ? uint(code) : (code > -1.5 ? m.primaryColor : (code > -2.5 ? m.secondaryColor : m.accentColor));
   return pow(float3((rgb >> 16) & 255u, (rgb >> 8) & 255u, rgb & 255u) / 255.0, 2.2);
 }

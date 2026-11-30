@@ -9,17 +9,6 @@
 // texel (on the surface) so squares never turn into long spikes.
 #include "common.hlsli"
 
-struct SplatData {
-  float4x4 viewProj;
-  float4x4 view;
-  float4 origin; // xyz: probe origin, w: face size n
-  float4 forward[6];
-  float4 right[6];
-  float4 up[6];
-  float4 camera; // xyz: camera position
-  float4 params; // x: quad half-size scale, y: push away from the camera (fraction of the distance), z: dither threshold, w: +1 keep below / -1 keep above / 0 keep all
-  float4 face;   // x: the cube face this draw covers, y: 1 = corners stay on their rays (eye probe)
-};
 
 [[vk::binding(0, 0)]] ConstantBuffer<SplatData> data : register(b0, space0);
 [[vk::binding(1, 0)]] Texture2D normalDepthAtlas : register(t1, space0); // xyz: world normal, w: distance along the face axis
@@ -37,9 +26,9 @@ struct FsOut {
 
 VsOut vsMain(uint vid : SV_VertexID) {
   static const float2 corners[6] = {float2(-1, -1), float2(1, -1), float2(1, 1), float2(-1, -1), float2(1, 1), float2(-1, 1)};
-  uint n = uint(data.origin.w);
+  uint n = data.faceSize;
   uint local = vid / 6u;
-  uint faceIndex = uint(data.face.x);
+  uint faceIndex = data.faceIndex;
   uint x = local % n, y = local / n;
   int2 at = int2(int(faceIndex * n + x), int(y));
   float4 nd = normalDepthAtlas.Load(int3(at, 0));
@@ -48,18 +37,18 @@ VsOut vsMain(uint vid : SV_VertexID) {
   o.color = float4(0, 0, 0, 0);
   o.normalDepth = float4(0, 0, 0, 0);
   float threshold = bayer4(int2(int(x), int(y)));
-  bool dropped = (data.params.w > 0.5 && threshold >= data.params.z) || (data.params.w < -0.5 && threshold < data.params.z);
+  bool dropped = (data.keepTexels > 0 && threshold >= data.ditherThreshold) || (data.keepTexels < 0 && threshold < data.ditherThreshold);
   if (nd.w > kSkyDepth || dropped) {
     o.position = float4(2.0, 2.0, 2.0, 1.0); // nothing captured: collapse outside the view
     return o;
   }
 
-  float3 F = data.forward[faceIndex].xyz, R = data.right[faceIndex].xyz, U = data.up[faceIndex].xyz;
-  float3 origin = data.origin.xyz;
+  float3 F = data.faces[faceIndex].forward, R = data.faces[faceIndex].right, U = data.faces[faceIndex].up;
+  float3 origin = data.probeOrigin;
   // Texel centre in face coordinates (-1..1); row 0 is the top of the face.
   float cx = (float(x) + 0.5) / float(n) * 2.0 - 1.0;
   float cy = 1.0 - (float(y) + 0.5) / float(n) * 2.0;
-  float h = data.params.x / float(n); // half a texel, in face coordinates
+  float h = data.squareScale / float(n); // half a texel, in face coordinates
   float2 c = corners[vid % 6u];
   float3 rayCentre = F + R * cx + U * cy;
   float3 rayCorner = F + R * (cx + c.x * h) + U * (cy + c.y * h);
@@ -75,7 +64,7 @@ VsOut vsMain(uint vid : SV_VertexID) {
     // far away and the square becomes a long spike. Keep the corner on the
     // surface but no further than 3x a plain texel; the eye probe fills the rest.
     if (dot(normal, rayCorner) * dot(normal, rayCentre) > 0.0) {
-      if (data.face.y > 0.5) {
+      if (data.eyeProbe != 0) {
         // Eye probe: it sits at the camera, so corners anywhere on their own
         // rays tile the screen exactly. Keep them on the rays (no gaps), just
         // not absurdly far along them.
@@ -91,7 +80,7 @@ VsOut vsMain(uint vid : SV_VertexID) {
   // Lower-priority probes are pushed slightly away from the camera so that where
   // both probes cover a spot, the stable one wins (depth precision is not uniform,
   // so this is done in world space, not in clip space).
-  // Neighbouring squares overlap a little (params.x > 1) and are nearly coplanar,
+  // Neighbouring squares overlap a little (squareScale > 1) and are nearly coplanar,
   // so in the overlap the depth test would pick a winner by rounding noise: a
   // different one per GPU compiler (D3D12 vs Vulkan) and per frame (shimmer).
   // A fixed, tiny push per position in a 2x2 block gives any two neighbours,
@@ -101,7 +90,7 @@ VsOut vsMain(uint vid : SV_VertexID) {
   // shortcut: a fixed fraction of the distance; very far away it nears D32F's
   // precision (standard 0..1 depth). Revisit with reversed-Z depth.
   float tieBreak = float((x & 1u) + 2u * (y & 1u)) * 0.0005;
-  world += (world - data.camera.xyz) * (data.params.y + tieBreak);
+  world += (world - data.cameraPosition) * (data.pushAway + tieBreak);
   o.position = mul(data.viewProj, float4(world, 1.0));
   o.color = float4(finalAtlas.Load(int3(at, 0)).rgb, 0.0); // alpha 0: already tone mapped and palette-snapped
   o.normalDepth = float4(normal, -mul(data.view, float4(p, 1.0)).z);

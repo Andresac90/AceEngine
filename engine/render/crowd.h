@@ -31,24 +31,16 @@ namespace ace {
 
 class CrowdRenderer {
 public:
-  static constexpr u32 kBones = 9;      // must match kCrowdBones in crowd.hlsli
+  static constexpr u32 kBones = gpu::kCrowdBones;
   static constexpr u32 kMaxActors = 64; // CrowdActor entities drawn per frame
 
-  struct Node { // same layout as PathTracer::Node / BvhNode in the shaders
-    vec3 min;
-    u32 leftFirst; // interior: left child (right = left + 1); leaf: first item
-    vec3 max;
-    u32 count;     // 0 = interior
-  };
+  using Node = gpu::BvhNode; // leftFirst: interior = left child (right = left + 1), leaf = first item
   // Binned-SAH BVH over boxes. `order` receives the item order the leaves
   // refer to (leaf items are order[first .. first + count)). Node 0 is the root;
   // child and item indices are relative (callers add their own offsets).
   static void buildBoxBvh(const std::vector<Aabb>& boxes, std::vector<u32>& order, std::vector<Node>& nodes, u32 maxLeaf);
 
-  struct GpuMember { // CrowdMember in crowd.hlsli
-    vec4 posScale, facing, anim;
-    u32 colors[4];
-  };
+  using GpuMember = gpu::CrowdMember;
 
   struct Pose {
     quat q{1, 0, 0, 0};
@@ -117,16 +109,14 @@ private:
   std::string packPath_, membersPath_;
   u32 staticCount_ = 0, actorCount_ = 0, memberCount_ = 0;
   u32 dynamicNodeBase_ = 0, listStatic_ = 0;
-  u32 partHeaderBase_ = 0, modelHeaderBase_ = 0, clipBoxBase_ = 0;
+  u32 partHeaderBase_ = 0, clipBoxBase_ = 0;
   std::vector<Node> staticNodes_;       // CPU copy of the seated top level (for refits)
   std::vector<GpuMember> staticMembers_; // seated people in tree order
   bool refitBusy_ = false;
   std::vector<u32> modelVertexOffset_, modelVertexCount_;
   std::vector<std::pair<u32, u32>> staticRanges_, actorRanges_; // per model: (first list entry, count)
   u64 version_ = 0;
-  struct Data {
-    vec4 time, counts, events[3], wave, bounds;
-  } data_{};
+  gpu::CrowdData data_{};
 };
 
 } // namespace ace

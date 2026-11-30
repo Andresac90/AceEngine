@@ -9,10 +9,6 @@
 #include "common.hlsli"
 #include "crowd.hlsli"
 
-struct CrowdDraw {
-  CrowdData crowd;
-  float4 info; // x: first draw-list entry, y: first vertex of the model, z: vertices per person
-};
 
 [[vk::binding(0, 0)]] ConstantBuffer<FrameData> frame : register(b0, space0);
 [[vk::binding(1, 0)]] Texture2D shadowMap : register(t1, space0);
@@ -21,7 +17,7 @@ struct CrowdDraw {
 [[vk::binding(1, 1)]] StructuredBuffer<uint> drawList : register(t1, space1);
 [[vk::binding(2, 1)]] StructuredBuffer<CrowdMember> members : register(t2, space1);
 [[vk::binding(3, 1)]] StructuredBuffer<float4> table : register(t3, space1);
-[[vk::binding(4, 1)]] StructuredBuffer<float4> vertices : register(t4, space1); // (rest position, bone), (normal, color code), (face normal)
+[[vk::binding(4, 1)]] StructuredBuffer<CrowdVertex> vertices : register(t4, space1);
 
 struct VsOut {
   float4 position : SV_Position;
@@ -40,26 +36,25 @@ struct FsOut {
 };
 
 VsOut vsMain(uint vid : SV_VertexID) {
-  uint perPerson = uint(draw.info.z);
-  CrowdMember m = members[drawList[uint(draw.info.x) + vid / perPerson]];
-  uint v = uint(draw.info.y) + vid % perPerson;
-  float4 pv = vertices[v * 3u], nv = vertices[v * 3u + 1u];
-  CrowdPose p = crowdPose(table, draw.crowd, m, uint(pv.w));
-  float3 world = crowdToWorld(m, quatRotate(p.q, pv.xyz) + p.t);
+  uint perPerson = draw.verticesPerPerson;
+  CrowdMember m = members[drawList[draw.firstListEntry + vid / perPerson]];
+  CrowdVertex cv = vertices[draw.firstVertex + vid % perPerson];
+  CrowdPose p = crowdPose(table, draw.crowd, m, cv.bone);
+  float3 world = crowdToWorld(m, quatRotate(p.q, cv.restPosition) + p.t);
   VsOut o;
   o.position = mul(frame.viewProj, float4(world, 1.0));
-  o.normal = crowdDirToWorld(m, quatRotate(p.q, nv.xyz));
+  o.normal = crowdDirToWorld(m, quatRotate(p.q, cv.normal));
   o.worldPos = world;
-  o.restPos = pv.xyz;
+  o.restPos = cv.restPosition;
   o.viewDepth = -mul(frame.view, float4(world, 1.0)).z;
-  o.color = crowdColor(nv.w, m);
-  o.faceRest = vertices[v * 3u + 2u].xyz;
+  o.color = crowdColor(cv.colorCode, m);
+  o.faceRest = cv.faceNormal;
   // Yaw (about +Y, the sign crowdDirToWorld uses) times the bone rotation.
   // Half-angle formulas instead of atan2/sin/cos (their precision differs between GPU compilers).
-  float c = m.facing.x, s = m.facing.y;
+  float c = m.cosYaw, s = m.sinYaw;
   float4 yaw = float4(0.0, (s < 0.0 ? -1.0 : 1.0) * sqrt(max(0.0, 0.5 - 0.5 * c)), 0.0, sqrt(max(0.0, 0.5 + 0.5 * c)));
   o.rotation = float4(yaw.w * p.q.xyz + p.q.w * yaw.xyz + cross(yaw.xyz, p.q.xyz), yaw.w * p.q.w - dot(yaw.xyz, p.q.xyz));
-  o.scaleSeed = float2(m.posScale.w, m.facing.w);
+  o.scaleSeed = float2(m.scale, float(m.seed));
   return o;
 }
 

@@ -18,27 +18,13 @@
 [[vk::binding(5, 0)]] Texture2D paletteTexture : register(t5, space0); // ramp shading
 
 // The crowd (render/crowd.h): a top level over people, then rest-pose part BVHs.
-struct CrowdTri {
-  float3 v0;       // rest space
-  float colorCode; // see crowdColor
-  float3 e1;
-  float padding0;
-  float3 e2;
-  float padding1;
-  float3 n0;
-  float padding2;
-  float3 n1;
-  float padding3;
-  float3 n2;
-  float padding4;
-};
 // A cbuffer holding the struct (not ConstantBuffer<CrowdData>), so `crowd` is a plain
 // struct value that can be passed to the crowd.hlsli functions.
 [[vk::binding(0, 1)]] cbuffer CrowdConstants : register(b0, space1) { CrowdData crowd; };
 [[vk::binding(1, 1)]] StructuredBuffer<BvhNode> crowdNodes : register(t1, space1);
 [[vk::binding(2, 1)]] StructuredBuffer<CrowdMember> crowdMembers : register(t2, space1);
 [[vk::binding(3, 1)]] StructuredBuffer<float4> crowdTable : register(t3, space1);
-[[vk::binding(4, 1)]] StructuredBuffer<CrowdTri> crowdTris : register(t4, space1);
+[[vk::binding(4, 1)]] StructuredBuffer<CrowdTriangle> crowdTris : register(t4, space1);
 static const uint kNoMember = 0xFFFFFFFFu;
 
 // Last frame's output of this target (temporal reprojection).
@@ -154,7 +140,7 @@ bool tracePart(uint root, float3 origin, float3 dir, uint rayFlags, inout Hit hi
       continue;
     }
     for (uint i = first; i < first + count; i++) {
-      CrowdTri tri = crowdTris[i];
+      CrowdTriangle tri = crowdTris[i];
       float3 p = cross(dir, tri.e2);
       float det = dot(tri.e1, p);
       if (abs(det) < 1e-12) continue;
@@ -187,21 +173,21 @@ bool tracePart(uint root, float3 origin, float3 dir, uint rayFlags, inout Hit hi
 uint crowdBoneBox(CrowdAnim anim, uint bone) {
   if (anim.weight <= 0.0) return anim.frameA + bone * 4u + 2u;
   if (anim.weight >= 1.0) return anim.frameB + bone * 4u + 2u;
-  uint clips = uint(crowd.counts.x);
-  return uint(crowd.bounds.z) + (((anim.model * clips + anim.clipA) * clips + anim.clipB) * kCrowdBones + bone) * 2u;
+  uint clips = crowd.clipsPerModel;
+  return crowd.pairBoxBase + (((anim.model * clips + anim.clipA) * clips + anim.clipB) * kCrowdBones + bone) * 2u;
 }
 
 bool traceMember(uint mi, float3 origin, float3 dir, uint rayFlags, inout Hit hit) {
   CrowdMember m = crowdMembers[mi];
-  float invScale = 1.0 / m.posScale.w;
-  float3 oc = crowdDirToCharacter(m, origin - m.posScale.xyz) * invScale;
+  float invScale = 1.0 / m.scale;
+  float3 oc = crowdDirToCharacter(m, origin - m.feet) * invScale;
   float3 dc = crowdDirToCharacter(m, dir) * invScale;
   float3 invDc = 1.0 / dc;
   CrowdAnim anim = crowdAnim(crowdTable, crowd, m);
   bool found = false;
   for (uint bone = 0; bone < kCrowdBones; bone++) {
     // Part header: x (bits) its rest-pose BVH root, y 1 = the model has this part.
-    float4 part = crowdTable[uint(crowd.time.z) + anim.model * kCrowdBones + bone];
+    float4 part = crowdTable[crowd.partHeaderBase + anim.model * kCrowdBones + bone];
     if (part.y < 0.5) continue;
     // The bone's box for the pose shown now: missing it skips the pose
     // evaluation and the triangles.
@@ -236,12 +222,12 @@ bool traceMember(uint mi, float3 origin, float3 dir, uint rayFlags, inout Hit hi
 // Both top levels: seated people (built once over pose-conservative boxes)
 // and the moving actors (rebuilt every frame on the CPU).
 bool traceCrowd(float3 origin, float3 dir, uint rayFlags, inout Hit hit) {
-  if (crowd.time.y < 0.5) return false;
+  if (crowd.present == 0) return false;
   float3 invDir = 1.0 / dir;
   bool found = false;
   for (int level = 0; level < 2; level++) {
-    uint root = level == 0 ? 0u : uint(max(crowd.counts.y, 0.0));
-    if (level == 1 && crowd.counts.y < 0.0) break;
+    if (level == 1 && crowd.dynamicRoot < 0) break;
+    uint root = level == 0 ? 0u : uint(crowd.dynamicRoot);
     uint stack[32];
     float stackT[32];
     int sp = 0;
@@ -421,7 +407,7 @@ Surface crowdProxySurface(Hit h, float3 origin, float3 dir) {
   float3 lo = crowdTable[box].xyz, hi = crowdTable[box + 1u].xyz;
   Surface s;
   s.pos = origin + dir * h.t;
-  float3 local = crowdDirToCharacter(m, s.pos - m.posScale.xyz) / m.posScale.w;
+  float3 local = crowdDirToCharacter(m, s.pos - m.feet) / m.scale;
   float3 d = (local - (lo + hi) * 0.5) / max((hi - lo) * 0.5, 1e-4);
   float3 a = abs(d);
   float3 nLocal = a.x >= a.y && a.x >= a.z ? float3(sign(d.x), 0, 0) : (a.y >= a.z ? float3(0, sign(d.y), 0) : float3(0, 0, sign(d.z)));
@@ -440,7 +426,7 @@ Surface crowdProxySurface(Hit h, float3 origin, float3 dir) {
 
 Surface crowdSurface(Hit h, float3 dir, bool snap) {
   CrowdMember m = crowdMembers[h.member];
-  CrowdTri tri = crowdTris[h.tri];
+  CrowdTriangle tri = crowdTris[h.tri];
   CrowdPose p = crowdPose(crowdTable, crowd, m, h.bone);
   float u = h.u, v = h.v;
   float3 rest = tri.v0 + tri.e1 * u + tri.e2 * v;
