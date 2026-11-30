@@ -442,11 +442,17 @@ static rest-pose geometry inside animated cells):
   two-partition top level, like DXR's partitioned TLAS).
 - **Per-bone culling.** Inside a person, each bone's box for the pose shown
   now is tested before its pose is evaluated.
-- **Proxies for secondary rays.** Shadow and bounce rays stop at the bone
-  boxes (character space, the held frame's exact box) instead of triangles;
-  a ray starting inside a box passes through (no self-shadowing). Camera rays
-  and reflections stay exact. Like the simplified scenes games trace for
-  indirect light (Lumen's surface cache, foliage LODs).
+- **Proxies for bounced light.** Bounce rays, and shadow rays fired from
+  bounce vertices, stop at the bone boxes (character space, the held frame's
+  exact box) instead of triangles; a ray starting inside a box passes through
+  (no self-shadowing). Their light is averaged, so the box shape barely shows.
+  Camera rays, reflections and the shadow rays of the camera's first hit stay
+  exact, because their result is seen directly. Like the simplified scenes
+  games trace for indirect light (Lumen's surface cache, foliage LODs).
+  Fixed 2026-11-30: first-hit shadow rays used the boxes too, so every skater
+  stood on a solid black square (the union of its nine bone boxes).
+  The extra cost was within measurement noise on the RTX 5070 Ti laptop
+  (53 vs 54-59 ms; the same build drifted from 53 to 74 ms during the test).
 - **Pixel-art rules hold.** Texel-space lighting snaps the hit to the centre
   of its texel *in rest space* (grid projected along the rest triangle's
   dominant axis, `texelsPerUnit`), so lighting pixels stay attached to a
@@ -608,7 +614,8 @@ above are pessimistic.
   person (Gruen et al. 2026) would allow smooth deformation with the same
   static rest-pose BVHs. Only point/sun lights and one emissive sample per
   vertex (no ReSTIR); a moving person's pixels keep 4 frames, so they are
-  noisier than the still arena; secondary rays see people as boxes; people
+  noisier than the still arena; bounce light sees people as boxes (shadows
+  at the camera's first hit use their real shape); people
   are drawn without raster shadows; the raster pass draws all 18,125 people
   every view (no culling or LOD), so world pixels (12 views) is slow.
 - Reprojection uses the nearest pixel (no filtering) and only the camera's

@@ -36,9 +36,11 @@ static const uint kNoMember = 0xFFFFFFFFu;
 static const uint kRayClosestHit = 0;   // the nearest surface (camera rays, bounces, reflections)
 static const uint kRayAnyHit = 1;       // stop at the first surface found (shadow rays)
 static const uint kRaySkipSprites = 2;  // pass through sprite cards (probe captures draw them separately)
-// Bounce rays see each crowd body part as one box (its rest-pose bounds, moved
+// Rays that only carry bounced light (bounces, and shadow rays from bounce
+// vertices) see each crowd body part as one box (its rest-pose bounds, moved
 // by the current pose) instead of its triangles: a proxy, like the simplified
-// scenes games trace for indirect light. Camera rays and reflections stay exact.
+// scenes games trace for indirect light. Camera rays, reflections and the
+// first hit's shadow rays stay exact: their result is seen directly.
 static const uint kRayCrowdProxies = 4;
 // Report (Hit.crossedCrowd) when the ray passes a person's box in front of what
 // it hit: that pixel may change next frame, so it keeps a short history.
@@ -208,9 +210,10 @@ bool traceMember(uint mi, float3 origin, float3 dir, uint rayFlags, inout Hit hi
     uint box = crowdBoneBox(anim, bone);
     float tBox = boxEntry(oc, invDc, crowdTable[box].xyz, crowdTable[box + 1u].xyz, hit.t);
     if (tBox >= kMissed) continue;
-    if ((rayFlags & (kRayAnyHit | kRayCrowdProxies)) != 0) {
-      // Shadow and bounce rays stop at the box itself (a proxy, see
-      // kRayCrowdProxies). A ray starting inside it (leaving this part) passes through.
+    if ((rayFlags & kRayCrowdProxies) != 0) {
+      // Rays that only carry bounced light stop at the box itself (a proxy,
+      // see kRayCrowdProxies): that light is averaged, so the shape barely
+      // shows. A ray starting inside the box (leaving this part) passes through.
       if (tBox > 1e-4) {
         hit.t = tBox;
         hit.tri = kProxyTri;
@@ -517,12 +520,14 @@ uint pickLight(float r, uint count) {
 
 // Light arriving at a surface point straight from the sun, the point lights
 // and one emissive triangle (next-event estimation), all shadowed. `bandIt`
-// marks the camera's first hit: toon bands as in the raster path, and its
-// shadow rays report passing a person's box (`crowdInShadow`), since a moving
-// person's shadow there changes from frame to frame.
+// marks the camera's first hit: toon bands as in the raster path, shadows
+// with people's exact shapes (they are seen directly), and shadow rays that
+// report passing a person's box (`crowdInShadow`), since a moving person's
+// shadow there changes from frame to frame. At later vertices the light is
+// only bounced on, so people cast the shadows of their boxes (proxies).
 float3 directLight(float3 pos, float3 n, bool sprite, bool bandIt, inout uint rng, inout bool crowdInShadow) {
   float3 radiance = 0;
-  uint shadowFlags = kRayAnyHit | (bandIt ? kRayTrackCrowd : 0u);
+  uint shadowFlags = kRayAnyHit | (bandIt ? kRayTrackCrowd : kRayCrowdProxies);
   float bands = float(data.toonBands);
   float3 offset = (sprite ? data.sunDirection * 0.75 : n * 1e-3);
   float ndl = sprite ? 0.8 : dot(n, data.sunDirection);
