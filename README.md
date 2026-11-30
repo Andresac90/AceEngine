@@ -230,6 +230,9 @@ compared image to image; see HANDOFF.md §4.
 
 ## Projects and export
 
+Start here to build a game, or to extend the engine for one:
+[docs/MAKING_A_GAME.md](docs/MAKING_A_GAME.md).
+
 ```
 my_game/
   project.json            name, start scene, window size
