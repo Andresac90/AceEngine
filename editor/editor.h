@@ -66,6 +66,13 @@ private:
   void drawTopBar();
   void drawStatusBar();
   void drawViewport();
+  // The parts of drawViewport (viewport.cpp), in the order they run.
+  struct ViewportFrame;
+  void viewportDrop(const ViewportFrame& f);
+  void viewportCameraControls(const ViewportFrame& f);
+  void viewportBuildMode(const ViewportFrame& f);
+  bool viewportSelection(const ViewportFrame& f, const CameraView& cv);
+  Entity viewportIcons(const ViewportFrame& f);
   void drawSceneCard();
   void drawRightCard();
   void drawToolRail();
