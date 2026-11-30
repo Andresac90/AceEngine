@@ -121,6 +121,20 @@ release) to SPIR-V, plus DXIL on Windows, into `ace_data/shaders/`. Moving from
 `.slang` to `.hlsl` left every scene's screenshot pixel-identical on Metal and
 Vulkan.
 
+The files:
+
+| File | What it holds |
+| --- | --- |
+| `shader_types.h` | every struct the CPU writes for the GPU; included by C++ too (one definition) |
+| `common.hlsli` | dithering, toon bands, ramp shading, sky and haze |
+| `color.hlsli` | exact sRGB curves, 1/pi, luminance |
+| `fullscreen.hlsli` | the vertex shader of every full-screen pass (one triangle from the vertex index) |
+| `crowd.hlsli` | crowd animation, shared by the raster crowd and the path tracer |
+| one `.hlsl` per pass | `mesh`, `shadow`, `crowd`, `pathtrace`, `pt_copy`, `pt_denoise`, `pt_compose`, `probe_post`, `texel_splat`, `present`, `imgui` |
+
+The editor's Shaders tab (View > Shaders) shows any of them as HLSL or as a
+graph of entry point, functions and resources.
+
 Two HLSL rules the shaders follow so any compiler accepts them: no `select()`
 (an HLSL 2021 addition; `linearToSrgb` does one channel at a time instead), and
 a constant buffer whose contents are passed to functions is declared as
