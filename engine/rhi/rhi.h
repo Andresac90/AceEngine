@@ -167,7 +167,8 @@ struct AccelDesc {
 struct AccelInstance {
   AccelHandle bottom;
   f32 transform[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}; // rows of a 3x4 object-to-world matrix
-  u32 id = 0; // InstanceID() in the shader (24 bits)
+  u32 id = 0;      // InstanceID() in the shader (24 bits)
+  u8 mask = 0xFF;  // a ray sees the instance when (its mask & this) != 0 (TraceRayInline's InstanceInclusionMask)
 };
 
 class CommandList {

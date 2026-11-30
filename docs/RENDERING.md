@@ -234,11 +234,16 @@ scene's Render Settings each frame, so modes can be switched live in the editor.
   skip those lights (`light_mask.hlsli`). So the camera ray finds the surface
   the raster pass draws, moved to the same texel centre, and the shadows come
   from the same geometry as in the path tracer, people at their exact shapes:
-  skaters shadow the ice, fans the fans in front of them, the rig the roof
-  above it. Raster arena, broadcast shot, RTX 5070 Ti, D3D12: 7.3 -> 12.1 ms
-  median (90th percentile 7.4 -> 27.8 ms: the rays' cost follows the crowd's
-  animation). Without the hardware (Metal, `--software-rays`) point lights
-  cast no raster shadows; probe captures (world pixels) neither.
+  skaters shadow the ice, the rig the roof above it. The seated crowd casts
+  none (`kRaySkipSeated`; instance mask bit 2): 18,000 packed fans were most
+  of the rays' cost, and fans shadowing fans is left to the path tracer.
+  Raster arena, broadcast shot, RTX 5070 Ti, D3D12, offscreen: 7.3 ms without
+  shadows; 12.1 ms (90th percentile 27.8) with fans casting; 9.1 ms (9.7)
+  without. Without the hardware (Metal, `--software-rays`) point lights cast
+  no raster shadows; probe captures (world pixels) neither.
+  Measure offscreen (`--timing` with `--screenshot`): on screen, vsync caps
+  frames at the display's refresh (a 32 Hz Remote Desktop display made every
+  mode read 31 ms).
 - **Sprites**: camera-facing cards with cutout alpha, sheet animation and
   4/8-direction sheets (the row is chosen from the camera angle).
 - **Pixel-art resolution** (`pixelArt`, `pixelHeight`): the scene renders at a

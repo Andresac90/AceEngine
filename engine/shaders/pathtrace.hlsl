@@ -43,6 +43,11 @@ static const uint kRayCrowdProxies = 4;
 // of what it hit (a crowd person's box, or a box around a moving mesh or a
 // changing sprite): that pixel may change next frame, so it keeps a short history.
 static const uint kRayTrackMoving = 8;
+// Pass through the seated crowd (the raster light mask's shadow rays: 18,000
+// people packed in the stands are most of their cost, and fans shadowing fans
+// is left to the path tracer). Hardware rays: instance mask bit 2.
+static const uint kRaySkipSeated = 16;
+static const uint kInstanceSeated = 2u; // instance mask of the seated crowd; everything else is 1
 static const uint kProxyTri = 0xFFFFFFFEu; // Hit.tri of a proxy hit
 
 // Light and surface are kept apart so the light can be denoised without
@@ -251,7 +256,7 @@ bool traceCrowd(float3 origin, float3 dir, uint rayFlags, inout Hit hit) {
   if (crowd.present == 0) return false;
   float3 invDir = 1.0 / dir;
   bool found = false;
-  for (int level = 0; level < 2; level++) {
+  for (int level = (rayFlags & kRaySkipSeated) != 0 ? 1 : 0; level < 2; level++) {
     if (level == 1 && crowd.dynamicRoot < 0) break;
     uint root = level == 0 ? 0u : uint(crowd.dynamicRoot);
     uint stack[32];
@@ -386,7 +391,8 @@ bool trace(float3 origin, float3 dir, float tMax, uint rayFlags, out Hit hit) {
   ray.TMin = 1e-4; // as the software walk: hits closer than this are the surface the ray left
   ray.TMax = tMax;
   RayQuery<RAY_FLAG_NONE> q;
-  q.TraceRayInline(sceneAccel, (rayFlags & kRayAnyHit) != 0 ? RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH : RAY_FLAG_NONE, 0xFF, ray);
+  uint instanceMask = (rayFlags & kRaySkipSeated) != 0 ? 0xFFu & ~kInstanceSeated : 0xFFu;
+  q.TraceRayInline(sceneAccel, (rayFlags & kRayAnyHit) != 0 ? RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH : RAY_FLAG_NONE, instanceMask, ray);
   Hit person = hit; // the nearest person found so far
   float3 invDir = 1.0 / dir;
   while (q.Proceed()) {

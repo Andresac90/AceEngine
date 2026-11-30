@@ -1085,7 +1085,7 @@ void D3D12CommandList::buildAccel(AccelHandle accel, std::span<const AccelInstan
     d = {};
     memcpy(d.Transform, in.transform, sizeof(d.Transform));
     d.InstanceID = in.id;
-    d.InstanceMask = 0xFF;
+    d.InstanceMask = in.mask;
     d.AccelerationStructure = dev_.accels_.get(in.bottom.id).result->GetGPUVirtualAddress();
   }
   // A UAV barrier before (passes earlier in the frame may still read the old

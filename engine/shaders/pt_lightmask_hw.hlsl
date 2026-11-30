@@ -4,7 +4,8 @@
 // (light_mask.hlsli). The rays are the path tracer's own (trace, describe and
 // lampAmount from pathtrace.hlsl): the camera ray finds the same surface the
 // raster pass draws, moved to the same texel centre, and the shadow rays see
-// the same geometry, people included, at their exact shapes.
+// the same geometry at its exact shape, except the seated crowd (kRaySkipSeated):
+// skaters, boards and the rig cast raster shadows, fans only receive them.
 #define ACE_HARDWARE_RAYS 1
 #define ACE_TRACE_LIBRARY 1
 #include "pathtrace.hlsl"
@@ -26,7 +27,7 @@ float4 fsMain(FullscreenVertex i) : SV_Target0 {
     float rayLength;
     if (lampAmount(s.pos, s.n, s.sprite, k, rayOrigin, rayDir, rayLength) <= 0.0) continue; // unlit by it anyway
     Hit h;
-    if (trace(rayOrigin, rayDir, rayLength, kRayAnyHit, h)) blocked |= 1u << k;
+    if (trace(rayOrigin, rayDir, rayLength, kRayAnyHit | kRaySkipSeated, h)) blocked |= 1u << k;
   }
   return float4(float(blocked) / 255.0, 0, 0, 0);
 }

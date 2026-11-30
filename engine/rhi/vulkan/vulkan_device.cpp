@@ -1312,7 +1312,7 @@ void VulkanCommandList::buildAccel(AccelHandle accel, std::span<const AccelInsta
     out[i] = {};
     memcpy(out[i].transform.matrix, in.transform, sizeof(out[i].transform.matrix));
     out[i].instanceCustomIndex = in.id;
-    out[i].mask = 0xFF;
+    out[i].mask = in.mask;
     out[i].accelerationStructureReference = dev_.accels_.get(in.bottom.id).address;
   }
   // Passes and builds earlier in the frame may still read the old contents.

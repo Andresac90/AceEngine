@@ -650,7 +650,7 @@ void PathTracer::buildAccelerationStructures(CommandList& cmd) {
   u32 count = 0;
   for (const SceneAccel* a : {&stillAccel_, &movingAccel_, &spriteAccel_})
     if (a->handle) instances[count++] = {.bottom = a->handle, .id = a->start};
-  if (crowd.active() && seatedAccel_) instances[count++] = {.bottom = seatedAccel_, .id = 0};
+  if (crowd.active() && seatedAccel_) instances[count++] = {.bottom = seatedAccel_, .id = 0, .mask = 2}; // kInstanceSeated (pathtrace.hlsl)
   if (actors) instances[count++] = {.bottom = actorAccel_, .id = seated};
   u64 set = 0;
   for (u32 i = 0; i < count; i++) set = set * 31 + instances[i].bottom.id + 1;

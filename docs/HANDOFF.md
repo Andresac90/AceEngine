@@ -525,6 +525,8 @@ Pitfalls already hit:
   the type is empty). Check `CMAKE_BUILD_TYPE` in CMakeCache.txt before
   trusting CPU timings.
 - Time frames with `ace_player --timing <first>` (median inside the loop).
+  Add `--screenshot x.png` to time offscreen: on screen, vsync caps frames at
+  the display refresh (Remote Desktop: 32 Hz, so every mode reads 31 ms).
   Wall-clock runs include Metal pipeline compilation and PNG encoding,
   which vary by seconds and once made a 3x slowdown look like a speedup.
 - slangc emits SPIR-V 1.4 for `ddx`/`ddy` of some varyings even with
