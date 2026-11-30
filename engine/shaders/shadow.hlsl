@@ -26,6 +26,6 @@ VsOut vsMain(VsIn v) {
 
 float4 fsMain(VsOut i) : SV_Target0 {
   // World-mapped meshes use opaque tiling textures, so plain UVs are enough here.
-  if (draw.flags.y < 0.5 && albedoTexture.Sample(albedoSampler, i.uv).a * draw.color.a < 0.5) discard;
+  if (draw.worldTexels == 0 && albedoTexture.Sample(albedoSampler, i.uv).a * draw.color.a < 0.5) discard;
   return float4(i.position.z, 0.0, 0.0, 1.0);
 }

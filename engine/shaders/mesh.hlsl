@@ -50,10 +50,10 @@ VsOut vsMain(VsIn v) {
 
 // 1 = lit, 0 = in shadow. Unfiltered on purpose: pixel art wants a hard edge.
 float sunVisibility(float3 worldPos, float3 n) {
-  if (frame.params.y < 0.5) return 1.0;
+  if (frame.shadowsOn == 0) return 1.0;
   // Offset along the normal by ~1.5 shadow texels instead of a large depth bias:
   // removes acne without detaching shadows from their casters.
-  float4 lp = mul(frame.lightViewProj, float4(worldPos + n * frame.params.z * 1.5, 1.0));
+  float4 lp = mul(frame.lightViewProj, float4(worldPos + n * frame.shadowTexelSize * 1.5, 1.0));
   float2 uv = float2(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5);
   if (any(uv < 0.0) || any(uv >= 1.0) || lp.z >= 1.0) return 1.0;
   uint w, h;
@@ -76,10 +76,10 @@ FsOut fsMain(VsOut i) {
   // World-space mapping: project along the dominant normal axis, one texel =
   // 1 / texelsPerUnit world units, whatever the object's scale.
   float2 uv = i.uv;
-  if (draw.flags.y > 0.5) {
+  if (draw.worldTexels != 0) {
     float3 a = abs(n);
     float2 plane = a.y >= a.x && a.y >= a.z ? i.worldPos.xz : (a.x >= a.z ? float2(-i.worldPos.z, -i.worldPos.y) : float2(i.worldPos.x, -i.worldPos.y));
-    uv = plane * frame.params2.y / texSize;
+    uv = plane * frame.texelsPerUnit / texSize;
   }
   float4 albedo = albedoTexture.Sample(albedoSampler, uv) * i.color;
   if (albedo.a < 0.5) discard; // hard-edged cutout: pixel art has no soft alpha
@@ -92,7 +92,7 @@ FsOut fsMain(VsOut i) {
   if (textured) {
     float2 texel = floor(uv * texSize);
     ditherCoord = int2(texel);
-    if (frame.params2.x > 0.5) {
+    if (frame.texelLightingOn != 0) {
       float2 d = (texel + 0.5) / texSize - uv;
       float2 dx = ddx(uv), dy = ddy(uv);
       float det = dx.x * dy.y - dx.y * dy.x;
@@ -106,32 +106,32 @@ FsOut fsMain(VsOut i) {
 
   // A sprite is lit as one piece: it takes the sun or the shade of the spot it
   // stands on, like a character drawn over a painted background.
-  bool sprite = draw.flags.x > 0.5;
-  float light = sprite ? sunVisibility(draw.origin.xyz + frame.lightDir.xyz * 0.75, frame.lightDir.xyz)
-                       : saturate(dot(n, frame.lightDir.xyz));
+  bool sprite = draw.isSprite != 0;
+  float light = sprite ? sunVisibility(draw.spriteLitFrom + frame.sunDirection * 0.75, frame.sunDirection)
+                       : saturate(dot(n, frame.sunDirection));
   if (!sprite && light > 0.0) light *= sunVisibility(shadePos, n);
-  float bands = frame.params.x;
-  float jitter = sprite ? 0.0 : (bayer4(ditherCoord) - 0.5) * frame.params.w;
+  float bands = float(frame.toonBands);
+  float jitter = sprite ? 0.0 : (bayer4(ditherCoord) - 0.5) * frame.ditherAmount;
   light = banded(light, bands, jitter);
-  float3 radiance = frame.lightColor.rgb * light;
+  float3 radiance = frame.sunColor * light;
 
   // Point lights: banded the same way, so pools of light have hard pixel-art steps.
   // Sprites take them at their feet, as a whole, like the sun.
-  float3 at = sprite ? draw.origin.xyz : shadePos;
-  for (int k = 0; k < int(frame.pointInfo.x); k++) {
-    float3 toLamp = frame.pointPosition[k].xyz - at;
+  float3 at = sprite ? draw.spriteLitFrom : shadePos;
+  for (uint k = 0; k < frame.pointLightCount; k++) {
+    float3 toLamp = frame.pointLights[k].position - at;
     float dist = length(toLamp);
-    float fade = saturate(1.0 - dist / frame.pointPosition[k].w);
+    float fade = saturate(1.0 - dist / frame.pointLights[k].range);
     float facing = sprite ? 1.0 : saturate(dot(n, toLamp / max(dist, 1e-4)));
-    radiance += frame.pointColor[k].rgb * banded(facing * fade * fade, bands, jitter);
+    radiance += frame.pointLights[k].color * banded(facing * fade * fade, bands, jitter);
   }
-  float3 lit = albedo.rgb * (frame.ambient.rgb + radiance * (sprite ? 0.25 : 0.318));
-  if (frame.params2.z > 0.5 && !sprite) {
+  float3 lit = albedo.rgb * (frame.ambient + radiance * (sprite ? 0.25 : 0.318));
+  if (frame.rampShadingOn != 0 && !sprite) {
     // Ramp shading takes an amount of light. Fully lit = a white light of
     // intensity 3 (a typical daytime sun), so a dim night sun or a far torch
     // lands on the darker colors of each ramp.
     float amount = dot(radiance, float3(0.2126, 0.7152, 0.0722)) / 3.0;
-    lit = rampShade(paletteTexture, albedo.rgb, amount, int(frame.params2.w)); // sprites keep their drawn colors
+    lit = rampShade(paletteTexture, albedo.rgb, amount, int(frame.rampShadowSteps)); // sprites keep their drawn colors
   }
   FsOut o;
   o.color = float4(lit + draw.emissive.rgb, 1.0);

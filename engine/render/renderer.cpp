@@ -15,26 +15,56 @@ constexpr u32 kUniformAlign = 256; // satisfies every backend's minimum offset a
 constexpr Format kColorFormat = Format::RGBA16F;
 constexpr u32 kShadowMapSize = 2048;
 
+// The constant buffers below mirror shaders/common.hlsli and present.hlsl
+// member for member; the comments for each member are there.
 struct FrameData {
   mat4 view, viewProj;
-  vec4 lightDir, lightColor, ambient, params, params2;
+  vec3 sunDirection;
+  f32 padding0;
+  vec3 sunColor;
+  f32 padding1;
+  vec3 ambient;
+  f32 padding2;
+  u32 toonBands, shadowsOn;
+  f32 shadowTexelSize, ditherAmount;
+  u32 texelLightingOn;
+  f32 texelsPerUnit;
+  u32 rampShadingOn, rampShadowSteps;
   mat4 lightViewProj;
-  vec4 pointInfo;
-  vec4 pointPosition[8], pointColor[8];
+  u32 pointLightCount;
+  u32 padding3, padding4, padding5;
+  PointLight pointLights[8];
 };
 struct DrawData {
   mat4 model, normalMatrix;
-  vec4 color, emissive, flags, origin, uvRect;
+  vec4 color;
+  vec3 emissive;
+  f32 padding0;
+  u32 isSprite, worldTexels;
+  u32 padding1[2];
+  vec3 spriteLitFrom;
+  f32 padding2;
+  vec4 uvRect;
 };
 struct PresentData {
-  vec4 rect, outline, skyTop, skyBottom;
-  vec4 camRight, camUp, camForward; // world space; camRight.w: texel size (ortho), camUp.w: texel size per unit depth (perspective)
-  vec4 paletteInfo; // x: color count, y: dither amount
+  vec2 firstTexel, visibleTexels;
+  f32 outlineStrength, highlightStrength, exposure;
+  u32 outlinesOn;
+  vec3 cameraRight;
+  f32 texelSizeOrtho;
+  vec3 cameraUp;
+  f32 texelSizePerDepth;
+  vec3 cameraForward;
+  f32 padding0;
+  u32 paletteColorCount;
+  f32 ditherAmount;
+  u32 worldPixels, skyPixelSize;
   vec4 palette[64]; // sRGB
   mat4 invViewProj;
-  vec4 cameraPos;
   Atmosphere atmosphere;
 };
+static_assert(sizeof(FrameData) % 16 == 0 && sizeof(DrawData) % 16 == 0 && sizeof(PresentData) % 16 == 0,
+              "constant buffers are whole 16-byte rows");
 } // namespace
 
 Renderer::Renderer(Device& device) : device_(device) {
@@ -229,12 +259,18 @@ Atmosphere makeAtmosphere(Scene& scene, f64 seconds) {
   vec3 dir, color;
   findSun(scene, dir, color);
   Atmosphere a;
-  a.skyTop = vec4(toLinear(s.skyTop), 0);
-  a.skyBottom = vec4(toLinear(s.skyBottom), 0);
-  a.sunDir = vec4(dir, cosf(glm::radians(std::max(s.sunSize, 0.0f))));
-  a.sunColor = vec4(color, s.sunGlow);
-  a.fog = vec4(toLinear(s.fogColor), std::max(s.fogDensity, 0.0f));
-  a.clouds = vec4(glm::clamp(s.cloudCoverage, 0.0f, 1.0f), std::max(s.cloudScale, 0.01f), (f32)(seconds * s.cloudSpeed), glm::clamp(s.stars, 0.0f, 1.0f));
+  a.skyTop = toLinear(s.skyTop);
+  a.skyBottom = toLinear(s.skyBottom);
+  a.sunDirection = dir;
+  a.sunCosRadius = cosf(glm::radians(std::max(s.sunSize, 0.0f)));
+  a.sunColor = color;
+  a.sunGlow = s.sunGlow;
+  a.fogColor = toLinear(s.fogColor);
+  a.fogDensity = std::max(s.fogDensity, 0.0f);
+  a.cloudCoverage = glm::clamp(s.cloudCoverage, 0.0f, 1.0f);
+  a.cloudScale = std::max(s.cloudScale, 0.01f);
+  a.cloudDrift = (f32)(seconds * s.cloudSpeed);
+  a.stars = glm::clamp(s.stars, 0.0f, 1.0f);
   return a;
 }
 
@@ -306,41 +342,42 @@ f32 Renderer::fitShadowFrustum(Scene& scene, Assets& assets, vec3 lightDir, mat4
 void Renderer::drawRaster(CommandList& cmd, Scene& scene, Assets& assets, std::span<const RasterView> views, const mat4& spriteCamera) {
   if (views.empty()) return;
   FrameData frame{};
-  frame.lightDir = vec4(glm::normalize(vec3(0.4f, 1.0f, 0.3f)), 0.0f);
-  frame.lightColor = vec4(0.0f);
+  frame.sunDirection = glm::normalize(vec3(0.4f, 1.0f, 0.3f));
+  frame.sunColor = vec3(0.0f);
   bool haveSun = false;
   struct Lamp {
     f32 distance;
-    vec4 position, color;
+    PointLight light;
   };
   std::vector<Lamp> lamps;
   vec3 eye = vec3(spriteCamera[3]);
   for (auto [e, t, l] : scene.reg.view<Transform, Light>().each()) {
     if (l.point) {
       vec3 p = vec3(t.world[3]);
-      lamps.push_back({glm::distance(p, eye), vec4(p, std::max(l.range, 0.01f)), vec4(toLinear(l.color) * l.intensity, 0.0f)});
+      lamps.push_back({glm::distance(p, eye), {p, std::max(l.range, 0.01f), toLinear(l.color) * l.intensity}});
     } else if (!haveSun) {
       vec3 dir, color;
       findSun(scene, dir, color); // the first non-point light, i.e. this one
-      frame.lightDir = vec4(dir, 0.0f);
-      frame.lightColor = vec4(color, 0.0f);
+      frame.sunDirection = dir;
+      frame.sunColor = color;
       haveSun = true;
     }
   }
   std::sort(lamps.begin(), lamps.end(), [](const Lamp& a, const Lamp& b) { return a.distance < b.distance; });
   int lampCount = (int)std::min<size_t>(lamps.size(), 8);
-  for (int i = 0; i < lampCount; i++) {
-    frame.pointPosition[i] = lamps[i].position;
-    frame.pointColor[i] = lamps[i].color;
-  }
-  frame.pointInfo = vec4((f32)lampCount, 0, 0, 0);
-  frame.ambient = vec4(toLinear(scene.settings.ambient), 0.0f);
-  f32 shadowTexel = fitShadowFrustum(scene, assets, vec3(frame.lightDir), frame.lightViewProj);
-  frame.params = vec4((f32)scene.settings.toonBands, scene.settings.shadows ? 1.0f : 0.0f, shadowTexel, scene.settings.dither);
+  for (int i = 0; i < lampCount; i++) frame.pointLights[i] = lamps[i].light;
+  frame.pointLightCount = (u32)lampCount;
+  frame.ambient = toLinear(scene.settings.ambient);
+  frame.shadowTexelSize = fitShadowFrustum(scene, assets, frame.sunDirection, frame.lightViewProj);
+  frame.toonBands = (u32)std::max(scene.settings.toonBands, 0);
+  frame.shadowsOn = scene.settings.shadows;
+  frame.ditherAmount = scene.settings.dither;
   const Texture* palette = assets.texture(scene.settings.palette); // white 1x1 when unset
   bool ramps = scene.settings.rampShading && !scene.settings.palette.empty();
-  frame.params2 = vec4(scene.settings.texelLighting ? 1.0f : 0.0f, (f32)std::max(scene.settings.texelsPerUnit, 1), ramps ? 1.0f : 0.0f,
-                       (f32)glm::clamp(scene.settings.rampShadowSteps, 0, 15));
+  frame.texelLightingOn = scene.settings.texelLighting;
+  frame.texelsPerUnit = (f32)std::max(scene.settings.texelsPerUnit, 1);
+  frame.rampShadingOn = ramps;
+  frame.rampShadowSteps = (u32)glm::clamp(scene.settings.rampShadowSteps, 0, 15);
   BindGroupHandle frameGroupHandle = frameGroup(palette);
   std::vector<u32> frameOffsets;
   for (const RasterView& v : views) {
@@ -363,8 +400,8 @@ void Renderer::drawRaster(CommandList& cmd, Scene& scene, Assets& assets, std::s
     Item it{assets.mesh(m.mesh), assets.texture(m.texture), {}, t.world, false};
     it.data.model = t.world;
     it.data.color = toLinear(m.color);
-    it.data.emissive = vec4(toLinear(m.emissive), 0.0f);
-    it.data.flags = vec4(0, m.worldTexels ? 1.0f : 0.0f, 0, 0);
+    it.data.emissive = toLinear(m.emissive);
+    it.data.worldTexels = m.worldTexels;
     it.data.uvRect = vec4(0, 0, 1, 1);
     items.push_back(it);
   }
@@ -374,14 +411,14 @@ void Renderer::drawRaster(CommandList& cmd, Scene& scene, Assets& assets, std::s
   for (auto [e, t, s] : scene.reg.view<Transform, SpriteRenderer>().each()) {
     auto upright = [&](vec3 right) { return uprightCard(t.world, right); };
     mat4 size = glm::scale(mat4(1.0f), vec3(s.size, 1.0f));
-    vec3 sun = vec3(frame.lightDir);
+    vec3 sun = frame.sunDirection;
     Item it{quad, assets.texture(s.texture), {}, t.world * size, true};
     it.data.model = (s.billboard ? upright(vec3(camWorld[0])) : t.world) * size;
     if (s.billboard && fabsf(sun.y) < 0.999f) it.shadowModel = upright(glm::cross(vec3(0, 1, 0), sun)) * size;
     it.data.color = toLinear(s.color);
-    it.data.flags = vec4(1, 0, 0, 0);
+    it.data.isSprite = 1;
     // Lit from where it stands: the bottom edge of the card.
-    it.data.origin = vec4(vec3(t.world[3]) - vec3(0.0f, 0.5f * s.size.y * glm::length(vec3(t.world[1])), 0.0f), 0.0f);
+    it.data.spriteLitFrom = vec3(t.world[3]) - vec3(0.0f, 0.5f * s.size.y * glm::length(vec3(t.world[1])), 0.0f);
     it.data.uvRect = spriteUvRect(s, seconds, spriteDirection(s, t.world, vec3(camWorld[3])));
     items.push_back(it);
   }
@@ -618,26 +655,34 @@ void Renderer::render(CommandList& cmd, Scene& scene, Assets& assets, const Came
     ACE_ASSERT(presentPipeline, "failed to create present pipeline");
   }
   PresentData pd{};
-  pd.rect = worldPixels ? vec4(0, 0, (f32)width, (f32)height) : vec4((f32)margin - scroll.x, (f32)margin + scroll.y, shown.x, shown.y);
-  pd.outline = vec4(s.outlineStrength, s.highlightStrength, s.exposure, s.outlines && !worldPixels ? 1.0f : 0.0f);
-  pd.skyTop = vec4(toLinear(s.skyTop), 1.0f);
-  pd.skyBottom = vec4(toLinear(s.skyBottom), 1.0f);
+  if (worldPixels) {
+    pd.firstTexel = vec2(0.0f);
+    pd.visibleTexels = vec2((f32)width, (f32)height);
+  } else {
+    pd.firstTexel = vec2((f32)margin - scroll.x, (f32)margin + scroll.y);
+    pd.visibleTexels = shown;
+  }
+  pd.outlineStrength = s.outlineStrength;
+  pd.highlightStrength = s.highlightStrength;
+  pd.exposure = s.exposure;
+  pd.outlinesOn = s.outlines && !worldPixels;
   f32 texelsHigh = (f32)lowHeight_; // cam.orthoSize already covers the margin rows
-  pd.camRight = vec4(vec3(cv.world[0]), cam.orthographic ? 2.0f * cam.orthoSize / texelsHigh : 0.0f);
-  pd.camUp = vec4(vec3(cv.world[1]), cam.orthographic ? 0.0f : 2.0f * tanf(glm::radians(cam.fov) * 0.5f) / texelsHigh);
-  pd.camForward = vec4(-vec3(cv.world[2]), 0.0f);
+  pd.cameraRight = vec3(cv.world[0]);
+  pd.cameraUp = vec3(cv.world[1]);
+  pd.cameraForward = -vec3(cv.world[2]);
+  pd.texelSizeOrtho = cam.orthographic ? 2.0f * cam.orthoSize / texelsHigh : 0.0f;
+  pd.texelSizePerDepth = cam.orthographic ? 0.0f : 2.0f * tanf(glm::radians(cam.fov) * 0.5f) / texelsHigh;
   pd.invViewProj = glm::inverse((worldPixels ? cv.camera.projection(aspect) : proj) * (worldPixels ? glm::inverse(cv.world) : view));
-  pd.cameraPos = vec4(vec3(cv.world[3]), 0.0f);
   pd.atmosphere = makeAtmosphere(scene, time_);
   // Palette: the distinct colors of the palette image, in reading order.
   // shortcut: searched per output pixel in the shader; move to a low-resolution
   // pass + 3D lookup if it shows up in a profile.
-  pd.paletteInfo = vec4((f32)paletteColors(scene, assets, pd.palette), s.dither, 0, 0);
-  pd.paletteInfo.w = 1.0f;
+  pd.paletteColorCount = (u32)paletteColors(scene, assets, pd.palette);
+  pd.ditherAmount = s.dither;
+  pd.skyPixelSize = 1;
   if (worldPixels) { // geometry colors are final; the sky is drawn on a pixelHeight-sized grid
-    pd.paletteInfo.y = s.dither;
-    pd.paletteInfo.z = 1.0f;
-    pd.paletteInfo.w = (f32)std::max(1, (int)lroundf((f32)height / (f32)glm::clamp(s.pixelHeight, 16, 2160)));
+    pd.worldPixels = 1;
+    pd.skyPixelSize = (u32)std::max(1, (int)lroundf((f32)height / (f32)glm::clamp(s.pixelHeight, 16, 2160)));
   }
   u32 offset = pushUniform(&pd, sizeof(pd));
 

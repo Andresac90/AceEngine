@@ -74,7 +74,7 @@ FsOut fsMain(VsOut i) {
   // on the undeformed body, then the texel centre is carried back to the world
   // through this part's rigid transform.
   float3 a = abs(i.faceRest);
-  float tpu = frame.params2.y;
+  float tpu = frame.texelsPerUnit;
   float3 restCentre = i.restPos;
   int2 texel;
   if (a.y >= a.x && a.y >= a.z) {
@@ -88,22 +88,22 @@ FsOut fsMain(VsOut i) {
     restCentre.xy = (float2(texel) + 0.5) / tpu;
   }
   float3 shadePos = i.worldPos;
-  if (frame.params2.x > 0.5) shadePos += quatRotate(i.rotation, restCentre - i.restPos) * i.scaleSeed.x;
+  if (frame.texelLightingOn != 0) shadePos += quatRotate(i.rotation, restCentre - i.restPos) * i.scaleSeed.x;
 
-  float bands = frame.params.x;
-  float jitter = (bayer4(texel + int2(int(i.scaleSeed.y) & 3, 0)) - 0.5) * frame.params.w;
-  float3 radiance = frame.lightColor.rgb * banded(saturate(dot(n, frame.lightDir.xyz)), bands, jitter);
-  for (int k = 0; k < int(frame.pointInfo.x); k++) {
-    float3 toLamp = frame.pointPosition[k].xyz - shadePos;
+  float bands = float(frame.toonBands);
+  float jitter = (bayer4(texel + int2(int(i.scaleSeed.y) & 3, 0)) - 0.5) * frame.ditherAmount;
+  float3 radiance = frame.sunColor * banded(saturate(dot(n, frame.sunDirection)), bands, jitter);
+  for (uint k = 0; k < frame.pointLightCount; k++) {
+    float3 toLamp = frame.pointLights[k].position - shadePos;
     float dist = length(toLamp);
-    float fade = saturate(1.0 - dist / frame.pointPosition[k].w);
+    float fade = saturate(1.0 - dist / frame.pointLights[k].range);
     float facing = saturate(dot(n, toLamp / max(dist, 1e-4)));
-    radiance += frame.pointColor[k].rgb * banded(facing * fade * fade, bands, jitter);
+    radiance += frame.pointLights[k].color * banded(facing * fade * fade, bands, jitter);
   }
-  float3 lit = i.color * (frame.ambient.rgb + radiance * 0.318);
-  if (frame.params2.z > 0.5) {
+  float3 lit = i.color * (frame.ambient + radiance * 0.318);
+  if (frame.rampShadingOn != 0) {
     float amount = dot(radiance, float3(0.2126, 0.7152, 0.0722)) / 3.0;
-    lit = rampShade(paletteTexture, i.color, amount, int(frame.params2.w));
+    lit = rampShade(paletteTexture, i.color, amount, int(frame.rampShadowSteps));
   }
   FsOut o;
   o.color = float4(lit, 1.0);

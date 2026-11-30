@@ -42,9 +42,29 @@ class PathTracer;
 class TexelSplatter;
 class CrowdRenderer;
 
-// Sky, sun, clouds and haze for the shaders (common.hlsli, struct Atmosphere).
+// Sky, sun, clouds and haze for the shaders. Must match Atmosphere in
+// shaders/common.hlsli (same members, same order; see the layout rule there).
 struct Atmosphere {
-  vec4 skyTop, skyBottom, sunDir, sunColor, fog, clouds;
+  vec3 skyTop;
+  f32 padding0 = 0;
+  vec3 skyBottom;
+  f32 padding1 = 0;
+  vec3 sunDirection; // towards the sun
+  f32 sunCosRadius;  // cosine of the sun disc's angular radius
+  vec3 sunColor;     // linear rgb x intensity
+  f32 sunGlow;
+  vec3 fogColor;
+  f32 fogDensity;    // per world unit; 0 = no haze
+  f32 cloudCoverage, cloudScale, cloudDrift, stars;
+};
+static_assert(sizeof(Atmosphere) == 6 * 16, "Atmosphere must stay in 16-byte rows (common.hlsli)");
+
+// A point light as the shaders see it. Must match PointLight in common.hlsli.
+struct PointLight {
+  vec3 position;
+  f32 range;
+  vec3 color; // linear rgb x intensity
+  f32 padding = 0;
 };
 // The sun: the first Light without `point`. Returns false (and a default
 // direction, no light) if the scene has none.

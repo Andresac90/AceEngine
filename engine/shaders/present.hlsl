@@ -3,18 +3,26 @@
 // the hard-pixel upscale with a sub-texel scroll offset for smooth camera motion.
 #include "common.hlsli"
 
+// Must match PresentData in render/renderer.cpp.
 struct PresentData {
-  float4 rect;     // xy: first visible texel (may be fractional), zw: visible size in texels
-  float4 outline;  // x: outline strength, y: highlight strength, z: exposure, w: outlines on
-  float4 skyTop;
-  float4 skyBottom;
-  float4 camRight;   // xyz: world-space camera right, w: texel size in world units (orthographic)
-  float4 camUp;      // xyz: camera up, w: texel size per unit of depth (perspective)
-  float4 camForward;
-  float4 paletteInfo;  // x: number of palette colors (0 = no palette), y: dither amount, z: 1 = geometry colors are final (world pixels), w: sky pixel size
-  float4 palette[64];  // sRGB colors
-  float4x4 invViewProj; // of the projection the scene targets were drawn with
-  float4 cameraPos;
+  float2 firstTexel;      // first visible texel of the scene image (fractional: smooth scrolling)
+  float2 visibleTexels;   // how many scene texels the output shows
+  float outlineStrength;  // how much silhouettes darken
+  float highlightStrength;// how much convex creases brighten
+  float exposure;
+  uint outlinesOn;
+  float3 cameraRight;     // world space
+  float texelSizeOrtho;   // world units per texel (orthographic camera, else 0)
+  float3 cameraUp;
+  float texelSizePerDepth;// world units per texel per unit of depth (perspective camera, else 0)
+  float3 cameraForward;
+  float padding0;
+  uint paletteColorCount; // 0 = no palette snap
+  float ditherAmount;
+  uint worldPixels;       // 1 = geometry colors arrive finished (world-pixel mode)
+  uint skyPixelSize;      // screen pixels per sky pixel
+  float4 palette[64];     // sRGB colors (rgb)
+  float4x4 invViewProj;   // of the projection the scene targets were drawn with
   Atmosphere atmosphere;
 };
 
@@ -42,7 +50,7 @@ float3 rayDirection(float2 uv) { // uv 0..1 across the scene targets, y down
 }
 
 float3 tonemap(float3 c) {
-  c *= data.outline.z;
+  c *= data.exposure;
   return c / (1.0 + max(c.r, max(c.g, c.b)) * 0.25); // gentle shoulder, keeps flat colors flat
 }
 
@@ -50,29 +58,29 @@ float4 fsMain(VsOut i) : SV_Target0 {
   uint w, h;
   colorTexture.GetDimensions(w, h);
   int2 size = int2(w, h);
-  int2 p = clamp(int2(floor(data.rect.xy + i.uv * data.rect.zw)), int2(0, 0), size - 1);
+  int2 p = clamp(int2(floor(data.firstTexel + i.uv * data.visibleTexels)), int2(0, 0), size - 1);
 
   float4 nd = normalDepthTexture.Load(int3(p, 0));
   // Sky per game pixel, not per screen pixel, so it keeps the same hard grid.
   // In world-pixel mode the output is full resolution, so the sky gets its own
-  // coarse pixel grid (paletteInfo.w screen pixels per sky pixel).
-  int skyPixel = max(int(data.paletteInfo.w), 1);
+  // coarse pixel grid (skyPixelSize screen pixels per sky pixel).
+  int skyPixel = max(int(data.skyPixelSize), 1);
   int2 sp = p / skyPixel;
   float2 skyAt = (float2(sp) + 0.5) * float(skyPixel);
   float3 skyDir = rayDirection(skyAt / float2(size));
   float3 sky = skyRadiance(data.atmosphere, skyDir);
-  bool final = data.paletteInfo.z > 0.5;
+  bool final = data.worldPixels != 0;
   bool isSky = nd.w > kSkyDepth;
   float4 sceneColor = colorTexture.Load(int3(p, 0));
   bool done = final && sceneColor.a < 0.5; // world-pixel splats arrive finished (alpha 0); sprites over them do not
   float3 color = isSky ? sky : (done ? sceneColor.rgb : tonemap(sceneColor.rgb));
   if (!isSky && !done) { // haze (world-pixel splats got theirs per texel already)
     float3 dir = rayDirection((float2(p) + 0.5) / float2(size));
-    float dist = nd.w / max(dot(dir, data.camForward.xyz), 1e-3);
+    float dist = nd.w / max(dot(dir, data.cameraForward), 1e-3);
     color = applyFog(data.atmosphere, color, dist, dir);
   }
 
-  if (data.outline.w > 0.5) {
+  if (data.outlinesOn != 0) {
     static const int2 offsets[4] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1)};
     float depthEdge = 0.0;
     float normalEdge = 0.0;
@@ -84,24 +92,24 @@ float4 fsMain(VsOut i) : SV_Target0 {
       // Creases get a highlight only where the surface is convex (normals fan out
       // along the step to the neighbor), depth is continuous (else it is a
       // silhouette, handled above) and on one side of the edge, so it stays 1 texel.
-      float texel = data.camRight.w + data.camUp.w * nd.w;
-      float3 toNeighbor = (data.camRight.xyz * offsets[k].x - data.camUp.xyz * offsets[k].y) * texel + data.camForward.xyz * dd;
+      float texel = data.texelSizeOrtho + data.texelSizePerDepth * nd.w;
+      float3 toNeighbor = (data.cameraRight * offsets[k].x - data.cameraUp * offsets[k].y) * texel + data.cameraForward * dd;
       float convex = step(0.01, dot(q.xyz - nd.xyz, toNeighbor));
       float crease = 1.0 - dot(nd.xyz, q.xyz);
       float side = step(0.0, dot(nd.xyz - q.xyz, float3(0.6, 1.0, 0.4)));
       normalEdge += crease * convex * side * step(abs(dd), max(0.25, texel * 2.0));
     }
     if (nd.w < kSkyDepth) {
-      if (depthEdge > 0.6) color *= 1.0 - data.outline.x;
-      else if (normalEdge > 0.4) color *= 1.0 + data.outline.y;
+      if (depthEdge > 0.6) color *= 1.0 - data.outlineStrength;
+      else if (normalEdge > 0.4) color *= 1.0 + data.highlightStrength;
     }
   }
   // Limited palette: snap to the nearest palette color, with ordered dithering
   // on the low-resolution pixel grid. Compared in sRGB, which is closer to how
   // differences are perceived than linear light.
-  int count = int(data.paletteInfo.x);
+  int count = int(data.paletteColorCount);
   if (count > 0 && !done) {
-    float ditherAmount = final && !isSky ? 0.0 : data.paletteInfo.y; // full-resolution sprites: no screen-space dither
+    float ditherAmount = final && !isSky ? 0.0 : data.ditherAmount; // full-resolution sprites: no screen-space dither
     float3 c = pow(saturate(color), 1.0 / 2.2) + (bayer4(sp) - 0.5) * ditherAmount * 0.12;
     float best = 1e9;
     float3 chosen = c;
