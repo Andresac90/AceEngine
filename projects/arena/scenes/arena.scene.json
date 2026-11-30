@@ -38,8 +38,8 @@
   "ptSamples": 1,
   "ptBounces": 2,
   "denoise": true,
-  "exposure": 1.25,
-  "shadows": false
+  "shadows": false,
+  "exposure": 0.7
  },
  "entities": [
   {

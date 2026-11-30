@@ -376,6 +376,16 @@ team, idle clip, speed, phase, wave delay, three colors). `CrowdActor`
 entities add people driven by their Transform (the skaters). Scripts start
 team events and the wave with `ace.crowd_event` / `ace.crowd_wave`.
 
+Arena fixes, 2026-11-30 (in `tools/make_arena.py`, so a regenerated arena keeps
+them). The bowl, ribbon board and dasher boards were wound inside out: their
+front faces pointed away from the ice. The path tracer turns normals towards
+the viewer and hid it; the raster pass culled those faces (black stripes in
+the stands, no ads on the far boards) and lit them from the wrong side. The
+boards also had no thickness, so the stands saw the ads mirrored from behind;
+they now have a white top rail and outer face. Exposure is 0.7 instead of
+1.25: the ice reaches about 1.9 in linear light, and 1.25 pushed it past the
+tone map's white (1.33), which flattened its reflections and soft shadows.
+
 **The problem.** A path tracer needs a BVH over what it hits. Rebuilding one
 over every posed triangle each frame measured 0.47 ms and 0.11 MB per person
 with the engine's binned-SAH builder (2,000 people: 941 ms, 221 MB), i.e.

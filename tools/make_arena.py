@@ -141,23 +141,29 @@ def point_at(d, s):
             s -= length; u += math.pi / 2 * ref
     return point_at(d, 0.0)
 
+# Face direction matters: the raster pass culls back faces and lights by the
+# stored normal (the path tracer hides a wrong one by turning normals towards
+# the viewer). Mesh.quad's front is the side its corners run counter-clockwise.
+
 def strip(m, d0, y0, d1, y1, color, pts_fn=outline):
-    """Surface swept around the bowl between (offset d0, height y0) and (d1, y1)."""
+    """Surface swept around the bowl from (offset d0, height y0) to (d1, y1),
+    facing up (and towards the ice where it slopes)."""
     a, b = pts_fn(d0), pts_fn(d1)
-    rA, rB = RINK_R + d0, RINK_R + d1
     for i in range(len(a)):
         j = (i + 1) % len(a)
         p = lambda q, y: [q[0], y, q[1]]
-        m.quad(p(a[i], y0), p(b[i], y1), p(b[j], y1), p(a[j], y0), color)
+        m.quad(p(a[i], y0), p(a[j], y0), p(b[j], y1), p(b[i], y1), color)
 
 def ring_strip(m, d, y0, y1, color, inward=True):
+    """Vertical wall `d` metres outside the boards from height y0 to y1, facing
+    the ice (inward) or away from it."""
     pts = outline(d)
     for i in range(len(pts)):
         j = (i + 1) % len(pts)
         a, b = pts[i], pts[j]
         q = [[a[0], y0, a[1]], [b[0], y0, b[1]], [b[0], y1, b[1]], [a[0], y1, a[1]]]
-        if inward: m.quad(q[0], q[3], q[2], q[1], color)
-        else: m.quad(*q, color)
+        if inward: m.quad(*q, color)
+        else: m.quad(q[0], q[3], q[2], q[1], color)
 
 # ------------------------------------------------------------------ bowl
 LOWER_ROWS, UPPER_ROWS = 20, 19
@@ -291,22 +297,38 @@ def banner_texture(name, words, height, colors, bg, period):
     img.save(os.path.join(ART, name))
 
 def boards():
-    """Dasher boards: inner face textured (ads), yellow kick plate in the texture's bottom row."""
+    """Dasher boards, 1.07 m high and 0.15 m thick, around the rink.
+
+    Each segment has three faces. Corners go counter-clockwise as seen from the
+    side the face points to, so the raster pass (which culls back faces) shows
+    them and lights them from the right side:
+      inner face  towards the ice, textured with the ads (kick plate in the bottom row)
+      top rail    upwards, plain white (the texture's top row)
+      outer face  towards the stands, plain white
+    """
     m, uvs = Mesh(), []
-    pts = outline(0.0, step=1.0)
+    pts = outline(0.0, step=1.0)  # (x, z, outward normal x, outward normal z)
+    H, T = 1.07, 0.15             # height, thickness
+    WHITE = 0.02                  # v of the texture's white top row
     s = 0.0
-    H = 1.07
     for i in range(len(pts)):
         a, b = pts[i], pts[(i + 1) % len(pts)]
-        ln = math.hypot(b[0] - a[0], b[1] - a[1])
-        u0, u1 = s / 32.0, (s + ln) / 32.0
-        s += ln
-        q = [[a[0], 0, a[1]], [a[0], H, a[1]], [b[0], H, b[1]], [b[0], 0, b[1]]]
-        m.quad(*q, [1, 1, 1])
-        for t, uv in zip((0, 1, 2, 0, 2, 3), ([u0, 1], [u0, 0], [u1, 0], [u0, 1], [u1, 0], [u1, 1])): uvs.append(uv)
-        o = [[a[0] + a[2] * 0.15, H, a[1] + a[3] * 0.15], [b[0] + b[2] * 0.15, H, b[1] + b[3] * 0.15]]
-        m.quad(q[1], o[0], o[1], q[2], [1, 1, 1])  # top rail (white texel row)
-        for _ in range(6): uvs.append([u0, 0.02])
+        length = math.hypot(b[0] - a[0], b[1] - a[1])
+        u0, u1 = s / 32.0, (s + length) / 32.0
+        s += length
+        # Inner corners (on the rink edge) and outer corners (T further out).
+        a_lo, a_hi = [a[0], 0, a[1]], [a[0], H, a[1]]
+        b_lo, b_hi = [b[0], 0, b[1]], [b[0], H, b[1]]
+        out = lambda p, y: [p[0] + p[2] * T, y, p[1] + p[3] * T]
+        ao_lo, ao_hi, bo_lo, bo_hi = out(a, 0), out(a, H), out(b, 0), out(b, H)
+
+        def face(corners, corner_uvs):
+            m.quad(*corners, [1, 1, 1])
+            for k in (0, 1, 2, 0, 2, 3): uvs.append(corner_uvs[k])  # Mesh.quad's two triangles
+
+        face([b_lo, b_hi, a_hi, a_lo], [[u1, 1], [u1, 0], [u0, 0], [u0, 1]])  # inner: ads
+        face([a_hi, b_hi, bo_hi, ao_hi], [[u0, WHITE]] * 4)                   # top rail
+        face([ao_lo, ao_hi, bo_hi, bo_lo], [[u0, WHITE]] * 4)                 # outer
     return m, uvs
 
 def goal():
@@ -362,9 +384,11 @@ def ribbon(uv_period=40.0):
         ln = math.hypot(b[0] - a[0], b[1] - a[1])
         u0, u1 = s / uv_period, (s + ln) / uv_period
         s += ln
-        q = [[a[0], 9.6, a[1]], [b[0], 9.6, b[1]], [b[0], 10.9, b[1]], [a[0], 10.9, a[1]]]
-        m.quad(q[0], q[3], q[2], q[1], [1, 1, 1])
-        for uv in ([u0, 1], [u0, 0], [u1, 0], [u0, 1], [u1, 0], [u1, 1]): uvs.append(uv)
+        # Corners counter-clockwise seen from the ice: the board faces the rink.
+        corners = [[a[0], 9.6, a[1]], [b[0], 9.6, b[1]], [b[0], 10.9, b[1]], [a[0], 10.9, a[1]]]
+        corner_uvs = [[u0, 1], [u1, 1], [u1, 0], [u0, 0]]
+        m.quad(*corners, [1, 1, 1])
+        for k in (0, 1, 2, 0, 2, 3): uvs.append(corner_uvs[k])  # Mesh.quad's two triangles
     return m, uvs
 
 # ------------------------------------------------------------------ tube-man crowd pack
@@ -673,7 +697,10 @@ def scene(fans):
         "rampShading": False, "outlines": True, "outlineStrength": 0.45, "highlightStrength": 0.2,
         "ambient": [0.10, 0.11, 0.14], "skyTop": [0.02, 0.02, 0.03], "skyBottom": [0.04, 0.04, 0.05],
         "sunSize": 0.0, "sunGlow": 0.0, "fogDensity": 0.0, "cloudCoverage": 0.0, "stars": 0.0,
-        "ptSamples": 1, "ptBounces": 2, "denoise": True, "exposure": 1.25, "shadows": False,
+        "ptSamples": 1, "ptBounces": 2, "denoise": True, "shadows": False,
+        # The ice reaches ~1.9 in linear light: exposure 1.25 pushed it past the
+        # tone map's white (1.33), which clipped its reflections and soft shadows.
+        "exposure": 0.7,
     }
     E = [entity("Camera", {"Transform": tr((0, 17, -44)), "Camera": {"orthographic": False, "fov": 46, "nearPlane": 0.3, "farPlane": 250},
                            "Script": {"path": "scripts/camera.lua"}})]

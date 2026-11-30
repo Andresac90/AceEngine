@@ -432,6 +432,10 @@ tag (or a full commit hash for projects without release tags, as `stb` and
 
 Pitfalls already hit:
 
+- Generated meshes must face the right way: the raster pass culls back faces
+  and lights by the stored normal, while the path tracer turns normals towards
+  the viewer and hides a wrong winding. Check a new generator in raster mode.
+
 - Build tools must come from the pinned location, never PATH: the Vulkan SDK
   ships its own slangc, a different version (`cmake/Shaders.cmake`).
 
