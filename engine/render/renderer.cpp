@@ -14,10 +14,13 @@ constexpr u32 kUniformRingSize = 16 << 20; // per frame; hundreds of objects x s
 constexpr u32 kUniformAlign = 256; // satisfies every backend's minimum offset alignment
 constexpr Format kColorFormat = Format::RGBA16F;
 constexpr u32 kShadowMapSize = 2048;
+constexpr f32 kReflectionDistance = 40.0f; // world units a screen-space reflection ray is followed
+constexpr u32 kReflectionSteps = 64;       // samples along it (then 5 halvings refine a hit)
 
 using gpu::FrameData;
 using gpu::DrawData;
 using gpu::PresentData;
+using gpu::ReflectionData;
 } // namespace
 
 Renderer::Renderer(Device& device) : device_(device) {
@@ -43,6 +46,17 @@ Renderer::Renderer(Device& device) : device_(device) {
   present.bindings[1] = BindingType::Texture;
   present.bindings[2] = BindingType::Texture;
   presentLayout_ = device_.createBindGroupLayout(present);
+  // Screen-space reflections read the same inputs as present: constants, color, normal/depth.
+  reflectionLayout_ = device_.createBindGroupLayout(present);
+  PipelineDesc rp;
+  rp.name = "reflections";
+  rp.vertexShader = loadShader("reflections", ShaderStage::Vertex);
+  rp.fragmentShader = loadShader("reflections", ShaderStage::Fragment);
+  rp.bindGroupLayouts[0] = reflectionLayout_;
+  rp.colorFormats[0] = kColorFormat;
+  rp.cull = CullMode::None;
+  reflectionPipeline_ = device_.createPipeline(rp);
+  ACE_ASSERT(reflectionPipeline_, "failed to create the reflection pipeline");
 
   auto uboGroup = [&](BindGroupLayoutHandle layout, u32 size) {
     BindGroupDesc d;
@@ -279,6 +293,9 @@ void Renderer::ensureTargets(u32 w, u32 h) {
     device_.destroy(normalDepth_);
     device_.destroy(depth_);
     device_.destroy(presentGroup_);
+    device_.destroy(reflected_);
+    device_.destroy(reflectionGroup_);
+    device_.destroy(presentReflectedGroup_);
   }
   lowWidth_ = w;
   lowHeight_ = h;
@@ -293,6 +310,36 @@ void Renderer::ensureTargets(u32 w, u32 h) {
   d.entries[1].texture = color_;
   d.entries[2].texture = normalDepth_;
   presentGroup_ = device_.createBindGroup(d);
+
+  reflected_ = device_.createTexture({w, h, kColorFormat, rt, "scene color with reflections"});
+  d.layout = reflectionLayout_;
+  d.entries[0].size = sizeof(ReflectionData);
+  reflectionGroup_ = device_.createBindGroup(d); // reads color_
+  d.layout = presentLayout_;
+  d.entries[0].size = sizeof(PresentData);
+  d.entries[1].texture = reflected_;
+  presentReflectedGroup_ = device_.createBindGroup(d);
+}
+
+// Screen-space reflections: color_ -> reflected_ (reflections.hlsl).
+void Renderer::drawReflections(CommandList& cmd, const mat4& view, const mat4& proj) {
+  ReflectionData d{};
+  d.view = view;
+  d.proj = proj;
+  d.invProj = glm::inverse(proj);
+  d.maxDistance = kReflectionDistance;
+  d.steps = kReflectionSteps;
+  u32 offset = pushUniform(&d, sizeof(d));
+  RenderPassDesc pass;
+  pass.name = "reflections";
+  pass.color[0].texture = reflected_; // every pixel is written
+  cmd.beginRenderPass(pass);
+  cmd.setViewport(0, 0, (f32)lowWidth_, (f32)lowHeight_);
+  cmd.setScissor(0, 0, lowWidth_, lowHeight_);
+  cmd.setPipeline(reflectionPipeline_);
+  cmd.setBindGroup(0, reflectionGroup_, {&offset, 1});
+  cmd.draw(3);
+  cmd.endRenderPass();
 }
 
 // shortcut: one shadow map over the whole scene, so texel density drops as levels
@@ -354,6 +401,7 @@ void Renderer::drawRaster(CommandList& cmd, Scene& scene, Assets& assets, std::s
     it.data.model = t.world;
     it.data.color = toLinear(m.color);
     it.data.emissive = toLinear(m.emissive);
+    it.data.reflectivity = m.reflectivity;
     it.data.worldTexels = m.worldTexels;
     it.data.uvRect = vec4(0, 0, 1, 1);
     items.push_back(it);
@@ -574,6 +622,7 @@ void Renderer::render(CommandList& cmd, Scene& scene, Assets& assets, const Came
   // Orthographic views keep screen pixels: grid snapping is already stable for
   // them, and the eye probe needs a single eye point, which they do not have.
   bool worldPixels = s.worldPixels && !cv.camera.orthographic;
+  bool reflections = false; // present reads reflected_ instead of color_
   if (worldPixels) {
     // Pixels live in the world (texel splatting), so the image is drawn at the
     // output resolution; pixelHeight only sets the size of UI text.
@@ -593,6 +642,13 @@ void Renderer::render(CommandList& cmd, Scene& scene, Assets& assets, const Came
   } else {
     RasterView rv{view, proj, color_, normalDepth_, depth_, vec4(0, 0, (f32)lowWidth_, (f32)lowHeight_), true, false};
     drawRaster(cmd, scene, assets, {&rv, 1}, glm::inverse(view));
+    // Mirror surfaces (the path tracer traces its own reflections).
+    for (auto [e, m] : scene.reg.view<MeshRenderer>().each()) {
+      if (m.reflectivity <= 0.0f) continue;
+      drawReflections(cmd, view, proj);
+      reflections = true;
+      break;
+    }
   }
 
   PipelineHandle& presentPipeline = presentPipelines_[targetFormat];
@@ -646,7 +702,7 @@ void Renderer::render(CommandList& cmd, Scene& scene, Assets& assets, const Came
   cmd.setViewport(0, 0, (f32)width, (f32)height);
   cmd.setScissor(0, 0, width, height);
   cmd.setPipeline(presentPipeline);
-  cmd.setBindGroup(0, presentGroup_, {&offset, 1});
+  cmd.setBindGroup(0, reflections ? presentReflectedGroup_ : presentGroup_, {&offset, 1});
   cmd.draw(3);
   gameSize_ = shown;
   if (!texts.empty()) drawTexts(cmd, texts, targetFormat, width, height, (f32)height / shown.y);

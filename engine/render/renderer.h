@@ -133,6 +133,12 @@ private:
   rhi::SamplerHandle nearestSampler_;
 
   rhi::TextureHandle color_, normalDepth_, depth_;
+  // Screen-space reflections for raster scenes with mirror surfaces.
+  void drawReflections(rhi::CommandList& cmd, const mat4& view, const mat4& proj);
+  rhi::BindGroupLayoutHandle reflectionLayout_;
+  rhi::PipelineHandle reflectionPipeline_;
+  rhi::TextureHandle reflected_;                                // scene color with reflections
+  rhi::BindGroupHandle reflectionGroup_, presentReflectedGroup_; // read color_ / reflected_
   u32 lowWidth_ = 0, lowHeight_ = 0;
 
   std::unique_ptr<PathTracer> pathTracer_;

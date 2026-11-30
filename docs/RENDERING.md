@@ -130,7 +130,7 @@ The files:
 | `color.hlsli` | exact sRGB curves, 1/pi, luminance |
 | `fullscreen.hlsli` | the vertex shader of every full-screen pass (one triangle from the vertex index) |
 | `crowd.hlsli` | crowd animation, shared by the raster crowd and the path tracer |
-| one `.hlsl` per pass | `mesh`, `shadow`, `crowd`, `pathtrace`, `pt_copy`, `pt_denoise`, `pt_compose`, `probe_post`, `texel_splat`, `present`, `imgui` |
+| one `.hlsl` per pass | `mesh`, `shadow`, `crowd`, `reflections`, `pathtrace`, `pt_copy`, `pt_denoise`, `pt_compose`, `probe_post`, `texel_splat`, `present`, `imgui` |
 
 The editor's Shaders tab (View > Shaders) shows any of them as HLSL or as a
 graph of entry point, functions and resources.
@@ -164,7 +164,8 @@ same reason).
 
 ```
 scene pass    -> color RGBA16F (linear HDR) + normalDepth RGBA16F (world normal, view depth)
-                 raster:      shadow.hlsl (sun shadow map) + mesh.hlsl
+                 raster:      shadow.hlsl (sun shadow map) + mesh.hlsl, then
+                              reflections.hlsl if a mesh has reflectivity (section 6)
                  path traced: pathtrace.hlsl (reprojects last frame) -> pt_copy.hlsl
                               (keeps normal/depth) -> pt_denoise.hlsl x3 -> pt_compose.hlsl
                  crowds:      crowd.hlsl (raster) / traced inside pathtrace.hlsl (section 8b)
@@ -200,6 +201,17 @@ scene's Render Settings each frame, so modes can be switched live in the editor.
   reference (a white light of intensity 3), so night scenes stay dark.
 - **Sun shadows**: one 2048x2048 R32F map fitted to the whole scene; sprites
   cast shadows too.
+- **Screen-space reflections** (`reflections.hlsl`, `MeshRenderer.reflectivity`):
+  `mesh.hlsl` writes 1 + reflectivity into the scene color's alpha (alpha 0
+  still means a finished world-pixel color). A full-screen pass then marches
+  each mirror pixel's reflected view ray through the depth buffer, 64 steps
+  over 40 units, refines the first hit by five halvings, and blends that
+  pixel's color in with Schlick Fresnel, as the path tracer does. Rays that
+  leave the screen, or pass far behind an object, find nothing and the
+  surface keeps its own color; hits fade out near the screen edges. The pass
+  runs only when a mesh has reflectivity, so other scenes are unchanged and
+  pay nothing; in the raster arena it costs about 0.05 ms (5.56 -> 5.61 ms,
+  RTX 5070 Ti, D3D12). Roughness is ignored (mirror-sharp).
 - **Point lights**: up to 8 nearest the camera, banded like the sun, no raster
   shadows.
 - **Sprites**: camera-facing cards with cutout alpha, sheet animation and
@@ -303,7 +315,8 @@ triangles) from 269 to 109 ms per frame.
   in the mirror as seen directly. The reflection is written to the *glow*
   output (emission plus reflection, averaged over frames on mirror surfaces
   only), which compose adds after the surface color: it is neither tinted by
-  that color nor blurred by the diffuse denoiser. Raster mode has no reflections.
+  that color nor blurred by the diffuse denoiser. Raster mode uses screen-space
+  reflections instead (section 6).
   Fixed 2026-11-30: the reflection used to be divided by the surface color and
   stored with the diffuse light. The denoiser then blurred it away, and where
   neighbouring texels differ in color (ice markings) the division turned red
@@ -605,6 +618,10 @@ above are pessimistic.
   the sky's tint in bounce light) loses its hue in ramp mode.
 - One shadow map over the whole scene (fine for small levels; cascades are
   needed for large ones); no raster shadows for point lights.
+- Raster reflections are screen space: what is off screen or hidden is not
+  reflected (the path tracer has no such limit), and roughness is ignored.
+  The raster arena therefore shows no skater shadows (its lights are point
+  lights) and fewer reflections than the path-traced one.
 - No compute shaders in the RHI; one frame in flight; all buffers
   CPU-writable (no GPU-local static buffers, no sub-allocation).
 - World pixels: outlines stop at cube-face seams; the eye probe's

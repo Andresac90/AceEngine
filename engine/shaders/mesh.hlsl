@@ -32,7 +32,7 @@ struct VsOut {
   float3 worldPos : POSITION1;
 };
 struct FsOut {
-  float4 color : SV_Target0;
+  float4 color : SV_Target0;       // rgb: linear HDR; a: 1 + reflectivity (read by reflections.hlsl)
   float4 normalDepth : SV_Target1;
 };
 
@@ -129,7 +129,7 @@ FsOut fsMain(VsOut i) {
     lit = rampShade(paletteTexture, albedo.rgb, amount, int(frame.rampShadowSteps)); // sprites keep their drawn colors
   }
   FsOut o;
-  o.color = float4(lit + draw.emissive.rgb, 1.0);
+  o.color = float4(lit + draw.emissive.rgb, 1.0 + draw.reflectivity);
   o.normalDepth = float4(n, i.viewDepth);
   return o;
 }

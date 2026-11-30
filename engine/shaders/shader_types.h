@@ -86,7 +86,7 @@ struct DrawData {
   float4x4 normalMatrix;
   float4 color;         // linear rgba; multiplies the texture and vertex colors
   float3 emissive;      // linear rgb the surface gives off
-  float padding0;
+  float reflectivity;   // mirror reflectance facing the surface (Schlick F0); 0 = matte
   uint isSprite;        // 1 = a sprite card, lit as one piece from spriteLitFrom
   uint worldTexels;     // 1 = texture mapped in world space at texelsPerUnit, ignoring UVs
   uint padding1, padding2;
@@ -117,6 +117,18 @@ struct PresentData {
   float4 palette[64];      // sRGB colors (rgb)
   float4x4 invViewProj;    // of the projection the scene targets were drawn with
   Atmosphere atmosphere;
+};
+
+// ---------------------------------------------------------------- reflections (reflections.hlsl)
+
+// Screen-space reflections, between the raster scene pass and the present pass.
+struct ReflectionData {
+  float4x4 view;      // world -> view
+  float4x4 proj;      // view -> clip
+  float4x4 invProj;   // clip -> view
+  float maxDistance;  // how far a reflected ray is followed, in world units
+  uint steps;         // samples along that distance
+  float padding0, padding1;
 };
 
 // ---------------------------------------------------------------- path tracer (pathtrace.hlsl, pt_*.hlsl)
