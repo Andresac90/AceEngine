@@ -1,57 +1,6 @@
-// Constant-buffer layout rule (every struct the C++ side fills): members come
-// in rows of 16 bytes, each row one of: a float4 (or a 4x4 matrix = 4 rows),
-// a float3 FOLLOWED by one scalar, two float2, or four scalars. Then HLSL
-// (D3D12) and std140 (Vulkan, Metal) put every member at the same offset.
-// A float3/uint3 must start its row: after a scalar, HLSL packs it into the
-// same row but std140 moves it to the next one, and every later member shifts.
-// Flags are uint: 0 = off, 1 = on. Padding members are named padding*.
-
-// A point light (lamp). Must match PointLight in render/renderer.h.
-struct PointLight {
-  float3 position;
-  float range;    // light fades to 0 at this distance
-  float3 color;   // linear rgb x intensity
-  float padding;
-};
-
-// Shared by every scene shader. Must match FrameData in render/renderer.cpp.
-struct FrameData {
-  float4x4 view;
-  float4x4 viewProj;
-  float3 sunDirection;  // unit vector towards the sun
-  float padding0;
-  float3 sunColor;      // linear rgb x intensity (0 = no sun)
-  float padding1;
-  float3 ambient;       // linear rgb added everywhere
-  float padding2;
-  uint toonBands;        // light levels; 0 = smooth light
-  uint shadowsOn;
-  float shadowTexelSize; // one shadow-map texel, in world units
-  float ditherAmount;    // 0..1: ordered dithering between toon bands
-  uint texelLightingOn;  // light each texture texel at its centre (pixel-art look)
-  float texelsPerUnit;   // texture density of world-mapped surfaces
-  uint rampShadingOn;    // shade by stepping along palette ramps
-  uint rampShadowSteps;  // ramp colors between full light and full shadow
-  float4x4 lightViewProj; // world -> shadow-map clip space
-  uint pointLightCount;   // valid entries in pointLights (at most 8)
-  uint padding3, padding4, padding5;
-  PointLight pointLights[8];
-};
-
-// Per-draw constants. Must match DrawData in render/renderer.cpp.
-struct DrawData {
-  float4x4 model;
-  float4x4 normalMatrix;
-  float4 color;           // linear rgba; multiplies the texture and vertex colors
-  float3 emissive;        // linear rgb the surface gives off
-  float padding0;
-  uint isSprite;          // 1 = a sprite card, lit as one piece from spriteLitFrom
-  uint worldTexels;       // 1 = texture mapped in world space at texelsPerUnit, ignoring UVs
-  uint2 padding1;
-  float3 spriteLitFrom;   // sprites: the world point whose sun/shade the whole sprite takes (its feet)
-  float padding2;
-  float4 uvRect;          // uv = uv * uvRect.zw + uvRect.xy (sprite-sheet frame, horizontal flip)
-};
+// Shared helpers for every scene shader. The data structs (FrameData,
+// DrawData, Atmosphere, ...) are in shader_types.h, shared with the C++ side.
+#include "shader_types.h"
 
 // 4x4 ordered-dither threshold in 0..1 for an integer coordinate.
 float bayer4(int2 p) {
@@ -101,22 +50,6 @@ float3 rampShade(Texture2D palette, float3 albedoLinear, float light, int steps)
 // Sky, sun, clouds, stars and distance haze, shared by the present pass (screen
 // pixels, and the sky in every mode) and the probe post pass (world pixels).
 // Must match Atmosphere in render/renderer.h.
-struct Atmosphere {
-  float3 skyTop;        // linear color overhead
-  float padding0;
-  float3 skyBottom;     // linear color at the horizon
-  float padding1;
-  float3 sunDirection;  // unit vector towards the sun
-  float sunCosRadius;   // cosine of the sun disc's angular radius
-  float3 sunColor;      // linear rgb x intensity
-  float sunGlow;        // strength of the glow around the sun
-  float3 fogColor;      // linear haze color
-  float fogDensity;     // per world unit; 0 = no haze
-  float cloudCoverage;  // 0..1
-  float cloudScale;
-  float cloudDrift;     // offset that grows with time (clouds move)
-  float stars;          // 0..1 brightness of the stars where the sky is dark
-};
 
 // PCG integer hash: bit-exact on every GPU (float hashes are not, because
 // compilers may fuse their multiply-adds differently).

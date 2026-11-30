@@ -10,15 +10,7 @@ namespace ace {
 using namespace rhi;
 
 namespace {
-struct TraceData {
-  mat4 invViewProj, view;
-  vec4 lightDir, lightColor, params, lightInfo, ramp;
-  vec4 pointInfo, history;
-  vec4 pointPosition[8], pointColor[8];
-  mat4 prevViewProj, prevView;
-  vec4 viewport, reproject;
-  Atmosphere atmosphere;
-};
+using gpu::TraceData;
 constexpr u32 kAtlasSize = 1024;
 constexpr u32 kMovingHistoryFrames = 6; // after a scene change, every pixel keeps at most this many frames
 constexpr u32 kMaxAccumulatedFrames = 512; // RGBA16F stops gaining precision beyond this
@@ -120,12 +112,8 @@ void PathTracer::destroy(Buffers& b) {
 }
 
 namespace {
-struct DenoiseData {
-  vec4 rect, params;
-};
-struct ComposeData {
-  vec4 rect, ramp;
-};
+using gpu::DenoiseData;
+using gpu::ComposeData;
 constexpr int kDenoisePasses = 3; // tap spacing 1, 2, 4
 } // namespace
 
@@ -221,8 +209,8 @@ void PathTracer::buildBvh(std::vector<Triangle>& tris, std::vector<Node>& nodes)
       box.grow(vec3(t.v0 + t.e2));
       cbox.grow(centroid(t));
     }
-    nodes[r.node].min = box.min;
-    nodes[r.node].max = box.max;
+    nodes[r.node].boxMin = box.min;
+    nodes[r.node].boxMax = box.max;
     vec3 extent = cbox.max - cbox.min;
     constexpr int kBins = 16;
     int bestAxis = -1, bestBin = 0;
@@ -319,10 +307,10 @@ void PathTracer::rebuild(Scene& scene, Assets& assets, vec3 cameraRight, vec3 ca
   };
 
   std::vector<Triangle> tris;
-  auto addMesh = [&](const Mesh* mesh, const mat4& world, vec4 color, vec3 emissive, vec4 atlasRect, int flags, vec4 uvRect,
+  auto addMesh = [&](const Mesh* mesh, const mat4& world, vec4 color, vec3 emissive, vec4 atlasRect, u32 flags, vec4 uvRect,
                      f32 reflectivity = 0.0f, f32 roughness = 0.0f) {
     mat3 nm = glm::transpose(glm::inverse(mat3(world)));
-    if (atlasRect.z > 0.0f) flags |= 4;
+    if (atlasRect.z > 0.0f) flags |= gpu::kTriTextured;
     for (size_t i = 0; i + 2 < mesh->indices.size(); i += 3) {
       const Vertex& a = mesh->vertices[mesh->indices[i]];
       const Vertex& b = mesh->vertices[mesh->indices[i + 1]];
@@ -333,30 +321,38 @@ void PathTracer::rebuild(Scene& scene, Assets& assets, vec3 cameraRight, vec3 ca
       // like the raster path does. One color per triangle showed every terrain
       // triangle as a flat patch ("squares") in path-traced images.
       auto rgb = [](const Vertex& v) { return (f32)v.color[0] + 256.0f * v.color[1] + 65536.0f * v.color[2]; };
-      Triangle tri;
-      tri.v0 = vec4(p0, rgb(a));
-      tri.e1 = vec4(p1 - p0, rgb(b));
-      tri.e2 = vec4(p2 - p0, rgb(c));
-      tri.n0 = vec4(glm::normalize(nm * a.normal), 0);
-      tri.n1 = vec4(glm::normalize(nm * b.normal), 0);
-      tri.n2 = vec4(glm::normalize(nm * c.normal), 0);
+      Triangle tri{};
+      tri.v0 = p0;
+      tri.e1 = p1 - p0;
+      tri.e2 = p2 - p0;
+      tri.packedColor0 = rgb(a);
+      tri.packedColor1 = rgb(b);
+      tri.packedColor2 = rgb(c);
+      tri.n0 = glm::normalize(nm * a.normal);
+      tri.n1 = glm::normalize(nm * b.normal);
+      tri.n2 = glm::normalize(nm * c.normal);
       tri.color = toLinear(color); // the material color; vertex alpha is unused here (cutouts come from textures)
-      tri.emissive = vec4(toLinear(emissive), glm::clamp(reflectivity, 0.0f, 1.0f));
+      tri.emissive = toLinear(emissive);
+      tri.reflectivity = glm::clamp(reflectivity, 0.0f, 1.0f);
       auto uv = [&](const Vertex& v) { return v.uv * vec2(uvRect.z, uvRect.w) + vec2(uvRect.x, uvRect.y); };
-      tri.uv01 = vec4(uv(a), uv(b));
-      tri.uv2Flags = vec4(uv(c), (f32)flags, std::max(roughness, 0.0f));
-      tri.atlas = atlasRect;
+      tri.uv0 = uv(a);
+      tri.uv1 = uv(b);
+      tri.uv2 = uv(c);
+      tri.flags = flags;
+      tri.roughness = std::max(roughness, 0.0f);
+      tri.atlasOrigin = vec2(atlasRect.x, atlasRect.y);
+      tri.atlasSize = vec2(atlasRect.z, atlasRect.w);
       tris.push_back(tri);
     }
   };
   for (auto [e, t, m] : scene.reg.view<Transform, MeshRenderer>().each())
-    addMesh(assets.mesh(m.mesh), t.world, m.color, m.emissive, place(assets.texture(m.texture)), m.worldTexels ? 1 : 0, vec4(0, 0, 1, 1),
+    addMesh(assets.mesh(m.mesh), t.world, m.color, m.emissive, place(assets.texture(m.texture)), m.worldTexels ? gpu::kTriWorldTexels : 0u, vec4(0, 0, 1, 1),
             m.reflectivity, m.roughness);
   const Mesh* quad = assets.mesh("builtin:quad");
   f64 seconds = r_.time();
   for (auto [e, t, s] : scene.reg.view<Transform, SpriteRenderer>().each()) {
     mat4 model = (s.billboard ? uprightCard(t.world, cameraRight) : t.world) * glm::scale(mat4(1.0f), vec3(s.size, 1.0f));
-    addMesh(quad, model, s.color, vec3(0.0f), place(assets.texture(s.texture)), 2, spriteUvRect(s, seconds, spriteDirection(s, t.world, cameraPosition)));
+    addMesh(quad, model, s.color, vec3(0.0f), place(assets.texture(s.texture)), gpu::kTriSprite, spriteUvRect(s, seconds, spriteDirection(s, t.world, cameraPosition)));
   }
   r_.device().writeTexture(atlas_, atlasPixels.data());
 
@@ -369,26 +365,25 @@ void PathTracer::rebuild(Scene& scene, Assets& assets, vec3 cameraRight, vec3 ca
   // brightness): with uniform picking, a few big flood panels next to a thousand
   // tiny scoreboard pixels got almost no samples, and the image was noisy.
   // The shader searches the cumulative probabilities (z) and divides by w.
-  std::vector<vec4> lights;
+  std::vector<gpu::EmissiveTriangle> lights;
   f64 totalPower = 0.0;
   for (u32 i = 0; i < tris.size(); i++) {
-    f32 area = 0.5f * glm::length(glm::cross(vec3(tris[i].e1), vec3(tris[i].e2)));
-    f32 brightness = glm::dot(vec3(tris[i].emissive), vec3(0.2126f, 0.7152f, 0.0722f));
-    if (glm::compMax(vec3(tris[i].emissive)) <= 0.0f || area <= 0.0f) continue;
-    vec4 entry(0.0f, area, 0.0f, area * std::max(brightness, 1e-6f));
-    memcpy(&entry.x, &i, sizeof(u32));
-    lights.push_back(entry);
-    totalPower += entry.w;
+    f32 area = 0.5f * glm::length(glm::cross(tris[i].e1, tris[i].e2));
+    f32 brightness = glm::dot(tris[i].emissive, vec3(0.2126f, 0.7152f, 0.0722f));
+    if (glm::compMax(tris[i].emissive) <= 0.0f || area <= 0.0f) continue;
+    f32 power = area * std::max(brightness, 1e-6f); // turned into a probability below
+    lights.push_back({i, area, 0.0f, power});
+    totalPower += power;
   }
   f64 running = 0.0;
-  for (vec4& l : lights) {
-    running += l.w;
-    l.w = (f32)(l.w / totalPower);
-    l.z = (f32)(running / totalPower);
+  for (gpu::EmissiveTriangle& l : lights) {
+    running += l.probability;
+    l.probability = (f32)(l.probability / totalPower);
+    l.cumulativeProbability = (f32)(running / totalPower);
   }
-  if (!lights.empty()) lights.back().z = 1.0f; // rounding must not leave a gap at the end
+  if (!lights.empty()) lights.back().cumulativeProbability = 1.0f; // rounding must not leave a gap at the end
   lightCount_ = (u32)lights.size();
-  if (lights.empty()) lights.push_back(vec4(0.0f)); // buffers cannot be empty
+  if (lights.empty()) lights.push_back({}); // buffers cannot be empty
 
   Device& dev = r_.device();
   bool grew = false;
@@ -403,9 +398,9 @@ void PathTracer::rebuild(Scene& scene, Assets& assets, vec3 cameraRight, vec3 ca
   fit(nodeBuffer_, nodeCapacity_, nodes.size() * sizeof(Node), "bvh nodes");
   fit(triBuffer_, triCapacity_, tris.size() * sizeof(Triangle), "bvh triangles");
   dev.writeBuffer(nodeBuffer_, 0, nodes.data(), nodes.size() * sizeof(Node));
-  fit(lightBuffer_, lightCapacity_, lights.size() * sizeof(vec4), "bvh lights");
+  fit(lightBuffer_, lightCapacity_, lights.size() * sizeof(gpu::EmissiveTriangle), "bvh lights");
   dev.writeBuffer(triBuffer_, 0, tris.data(), tris.size() * sizeof(Triangle));
-  dev.writeBuffer(lightBuffer_, 0, lights.data(), lights.size() * sizeof(vec4));
+  dev.writeBuffer(lightBuffer_, 0, lights.data(), lights.size() * sizeof(gpu::EmissiveTriangle));
   if (grew && group_) {
     dev.destroy(group_); // recreated in render() against the new buffers
     group_ = {};
@@ -478,8 +473,8 @@ void PathTracer::render(CommandList& cmd, Scene& scene, Assets& assets, const ma
   TraceData d{};
   d.invViewProj = glm::inverse(proj * view);
   d.view = view;
-  d.lightDir = vec4(glm::normalize(vec3(0.4f, 1.0f, 0.3f)), 0);
-  d.lightColor = vec4(0);
+  d.sunDirection = glm::normalize(vec3(0.4f, 1.0f, 0.3f));
+  d.sunColor = vec3(0.0f);
   // The sun is the first non-point light; point lights: the 8 nearest the camera.
   bool haveSun = false;
   std::vector<std::pair<f32, int>> lamps;
@@ -489,8 +484,8 @@ void PathTracer::render(CommandList& cmd, Scene& scene, Assets& assets, const ma
       lamps.push_back({glm::distance(vec3(t.world[3]), cameraPosition), (int)lampEntities.size()});
       lampEntities.push_back(e);
     } else if (!haveSun) {
-      d.lightDir = vec4(glm::normalize(vec3(t.world[2])), 0);
-      d.lightColor = vec4(toLinear(l.color) * l.intensity, 0);
+      d.sunDirection = glm::normalize(vec3(t.world[2]));
+      d.sunColor = toLinear(l.color) * l.intensity;
       haveSun = true;
     }
   }
@@ -499,26 +494,34 @@ void PathTracer::render(CommandList& cmd, Scene& scene, Assets& assets, const ma
   for (int i = 0; i < lampCount; i++) {
     Entity e = lampEntities[lamps[i].second];
     const Light& l = scene.reg.get<Light>(e);
-    d.pointPosition[i] = vec4(vec3(scene.reg.get<Transform>(e).world[3]), std::max(l.range, 0.01f));
-    d.pointColor[i] = vec4(toLinear(l.color) * l.intensity, 0);
+    d.pointLights[i] = {vec3(scene.reg.get<Transform>(e).world[3]), std::max(l.range, 0.01f), toLinear(l.color) * l.intensity};
   }
-  d.pointInfo = vec4((f32)lampCount, 0, 0, 0);
+  d.pointLightCount = (u32)lampCount;
   CrowdRenderer& crowd = r_.crowd();
-  d.history = crowd.active() ? vec4(kCrowdStillHistory, kCrowdMovingHistory, kCrowdReflectedHistory, 0) : vec4(0.0f);
+  if (crowd.active()) {
+    d.historyStill = kCrowdStillHistory;
+    d.historyMoving = kCrowdMovingHistory;
+    d.historyReflected = kCrowdReflectedHistory;
+  }
   // Clouds frozen at time 0: their slow drift would change this data every
   // frame and restart the accumulation; it is invisible in the bounce light.
   d.atmosphere = makeAtmosphere(scene, 0.0);
-  d.params = vec4(0, (f32)(target.samples > 0 ? target.samples : scene.settings.ptSamples), (f32)scene.settings.ptBounces, (f32)scene.settings.toonBands);
-
-  d.lightInfo = vec4((f32)lightCount_, (f32)std::max(scene.settings.texelsPerUnit, 1), scene.settings.texelLighting ? 1.0f : 0.0f,
-                     target.skipSprites ? 1.0f : 0.0f);
+  d.samplesPerPixel = (u32)std::max(target.samples > 0 ? target.samples : scene.settings.ptSamples, 0);
+  d.bounces = (u32)std::max(scene.settings.ptBounces, 0);
+  d.toonBands = (u32)std::max(scene.settings.toonBands, 0);
+  d.emissiveTriangleCount = lightCount_;
+  d.texelsPerUnit = (f32)std::max(scene.settings.texelsPerUnit, 1);
+  d.texelLightingOn = scene.settings.texelLighting;
+  d.primaryRaysSkipSprites = target.skipSprites;
   // Ramp shading needs to know what "fully lit" is. Fixed, as in the raster
   // path: a white surface facing an intensity-3 white light (0.954), plus what a
   // typical daytime sky adds by bouncing (~0.25). A dim night then lands on the
   // dark end of each ramp instead of being stretched to full brightness.
   f32 fullyLit = 3.0f * 0.318f + 0.25f;
   bool ramps = scene.settings.rampShading && !scene.settings.palette.empty();
-  d.ramp = vec4(ramps ? 1.0f : 0.0f, (f32)glm::clamp(scene.settings.rampShadowSteps, 0, 15), fullyLit, 0);
+  d.rampShadingOn = ramps;
+  d.rampShadowSteps = (u32)glm::clamp(scene.settings.rampShadowSteps, 0, 15);
+  d.fullyLitLuminance = fullyLit;
 
   // Anything else that changes the image restarts the history. The camera is
   // left out: a moved camera reprojects last frame's light instead.
@@ -548,12 +551,15 @@ void PathTracer::render(CommandList& cmd, Scene& scene, Assets& assets, const ma
   h.stillFrames = still ? h.stillFrames : 0;
   if (target.settleFrames > 0 && h.stillFrames >= target.settleFrames && !crowd.active()) return;
   if (h.stillFrames < kMaxAccumulatedFrames) h.stillFrames++;
-  d.params.x = (f32)h.frame;
+  d.frameIndex = h.frame;
   if (h.frame < kMaxAccumulatedFrames) h.frame++;
   d.prevViewProj = h.prevViewProj;
   d.prevView = h.prevView;
-  d.viewport = target.viewport;
-  d.reproject = vec4(continuous ? 1.0f : 0.0f, h.clamp ? (f32)kMovingHistoryFrames : 0.0f, (f32)(kMaxAccumulatedFrames - 1), 0);
+  d.viewportOrigin = vec2(target.viewport.x, target.viewport.y);
+  d.viewportSize = vec2(target.viewport.z, target.viewport.w);
+  d.reuseHistory = continuous;
+  d.cutHistoryTo = h.clamp ? (f32)kMovingHistoryFrames : 0.0f;
+  d.maxHistoryFrames = (f32)(kMaxAccumulatedFrames - 1);
   h.clamp = false;
   u32 parity = h.parity;
   h.parity ^= 1u;
@@ -604,9 +610,9 @@ void PathTracer::render(CommandList& cmd, Scene& scene, Assets& assets, const ma
   // as the image converges and shadow edges come back sharp.
   if (denoise) {
     // Divided per pixel by sqrt(frames averaged) in the shader.
-    f32 tolerance = 0.4f * d.ramp.z;
+    f32 tolerance = 0.4f * d.fullyLitLuminance;
     for (int k = 0; k < kDenoisePasses; k++) {
-      DenoiseData dd{v, vec4((f32)(1 << k), tolerance, 0, 0)};
+      DenoiseData dd{vec2(v.x, v.y), vec2(v.z, v.w), (f32)(1 << k), tolerance};
       u32 dOffset = r_.pushUniform(&dd, sizeof(dd));
       RenderPassDesc dp;
       dp.name = "pt denoise";
@@ -622,7 +628,7 @@ void PathTracer::render(CommandList& cmd, Scene& scene, Assets& assets, const ma
   }
 
   // 3. compose: surface color x light (or the palette ramp color), plus emission
-  ComposeData cd{v, d.ramp};
+  ComposeData cd{d.rampShadingOn, d.rampShadowSteps, d.fullyLitLuminance};
   u32 cOffset = r_.pushUniform(&cd, sizeof(cd));
   RenderPassDesc cp;
   cp.name = "pt compose";

@@ -15,56 +15,9 @@ constexpr u32 kUniformAlign = 256; // satisfies every backend's minimum offset a
 constexpr Format kColorFormat = Format::RGBA16F;
 constexpr u32 kShadowMapSize = 2048;
 
-// The constant buffers below mirror shaders/common.hlsli and present.hlsl
-// member for member; the comments for each member are there.
-struct FrameData {
-  mat4 view, viewProj;
-  vec3 sunDirection;
-  f32 padding0;
-  vec3 sunColor;
-  f32 padding1;
-  vec3 ambient;
-  f32 padding2;
-  u32 toonBands, shadowsOn;
-  f32 shadowTexelSize, ditherAmount;
-  u32 texelLightingOn;
-  f32 texelsPerUnit;
-  u32 rampShadingOn, rampShadowSteps;
-  mat4 lightViewProj;
-  u32 pointLightCount;
-  u32 padding3, padding4, padding5;
-  PointLight pointLights[8];
-};
-struct DrawData {
-  mat4 model, normalMatrix;
-  vec4 color;
-  vec3 emissive;
-  f32 padding0;
-  u32 isSprite, worldTexels;
-  u32 padding1[2];
-  vec3 spriteLitFrom;
-  f32 padding2;
-  vec4 uvRect;
-};
-struct PresentData {
-  vec2 firstTexel, visibleTexels;
-  f32 outlineStrength, highlightStrength, exposure;
-  u32 outlinesOn;
-  vec3 cameraRight;
-  f32 texelSizeOrtho;
-  vec3 cameraUp;
-  f32 texelSizePerDepth;
-  vec3 cameraForward;
-  f32 padding0;
-  u32 paletteColorCount;
-  f32 ditherAmount;
-  u32 worldPixels, skyPixelSize;
-  vec4 palette[64]; // sRGB
-  mat4 invViewProj;
-  Atmosphere atmosphere;
-};
-static_assert(sizeof(FrameData) % 16 == 0 && sizeof(DrawData) % 16 == 0 && sizeof(PresentData) % 16 == 0,
-              "constant buffers are whole 16-byte rows");
+using gpu::FrameData;
+using gpu::DrawData;
+using gpu::PresentData;
 } // namespace
 
 Renderer::Renderer(Device& device) : device_(device) {
@@ -258,7 +211,7 @@ Atmosphere makeAtmosphere(Scene& scene, f64 seconds) {
   const RenderSettings& s = scene.settings;
   vec3 dir, color;
   findSun(scene, dir, color);
-  Atmosphere a;
+  Atmosphere a{};
   a.skyTop = toLinear(s.skyTop);
   a.skyBottom = toLinear(s.skyBottom);
   a.sunDirection = dir;

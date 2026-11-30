@@ -10,49 +10,27 @@
 #include "common.hlsli"
 #include "crowd.hlsli"
 
-struct TraceData {
-  float4x4 invViewProj;
-  float4x4 view;
-  float4 lightDir;
-  float4 lightColor;
-  float4 params;    // x: accumulated frames, y: samples per pixel, z: bounces, w: toon bands
-  float4 lightInfo; // x: number of emissive triangles, y: texels per world unit, z: texel-space lighting on, w: primary rays skip sprites
-  float4 ramp;      // x: ramp shading on, y: shadow steps, z: luminance of a fully lit white surface
-  float4 pointInfo; // x: number of point lights
-  float4 history;   // frames a pixel may average while a crowd moves: x still pixels (0 = unlimited), y pixels a moving person may cover, z pixels that only reflect one
-  float4 pointPosition[8]; // xyz: position, w: range
-  float4 pointColor[8];    // rgb * intensity
-  float4x4 prevViewProj;   // last frame's camera (temporal reprojection)
-  float4x4 prevView;
-  float4 viewport;         // x, y, width, height of this target's region
-  float4 reproject;        // x: 1 = last frame's light is ours to reuse, y: > 0 cut every pixel's frames to this once (scene changed), z: max frames
-  Atmosphere atmosphere;   // the same sky the present pass draws, so bounce light matches it
-};
-struct BvhNode {
-  float4 minLeft;  // xyz: box min, w (bits): left child, or first triangle for leaves
-  float4 maxCount; // xyz: box max, w (bits): triangle count (0 = interior node)
-};
-struct Triangle {
-  float4 v0, e1, e2; // w: the corner's sRGB vertex color as r + 256 g + 65536 b
-  float4 n0, n1, n2;
-  float4 color;
-  float4 emissive; // rgb: light given off (times the texture color), w: reflectivity (Schlick F0)
-  float4 uv01;     // uv of vertex 0 (xy) and vertex 1 (zw)
-  float4 uv2Flags; // xy: uv of vertex 2, z: flags (1 world texel mapping, 2 sprite/cutout, 4 textured), w: reflection roughness
-  float4 atlas;    // xy: first texel of this texture in the atlas, zw: its size in texels
-};
-
 [[vk::binding(0, 0)]] ConstantBuffer<TraceData> data : register(b0, space0);
 [[vk::binding(1, 0)]] StructuredBuffer<BvhNode> nodes : register(t1, space0);
 [[vk::binding(2, 0)]] StructuredBuffer<Triangle> triangles : register(t2, space0);
-[[vk::binding(3, 0)]] StructuredBuffer<float4> lights : register(t3, space0); // per emissive triangle: x (bits) = triangle index, y = area, z = cumulative pick probability, w = pick probability
+[[vk::binding(3, 0)]] StructuredBuffer<EmissiveTriangle> lights : register(t3, space0);
 [[vk::binding(4, 0)]] Texture2D atlasTexture : register(t4, space0);
 [[vk::binding(5, 0)]] Texture2D paletteTexture : register(t5, space0); // ramp shading
 
 // The crowd (render/crowd.h): a top level over people, then rest-pose part BVHs.
 struct CrowdTri {
-  float4 v0, e1, e2; // rest space; v0.w: color code (crowdColor)
-  float4 n0, n1, n2;
+  float3 v0;       // rest space
+  float colorCode; // see crowdColor
+  float3 e1;
+  float padding0;
+  float3 e2;
+  float padding1;
+  float3 n0;
+  float padding2;
+  float3 n1;
+  float padding3;
+  float3 n2;
+  float padding4;
 };
 // A cbuffer holding the struct (not ConstantBuffer<CrowdData>), so `crowd` is a plain
 // struct value that can be passed to the crowd.hlsli functions.
@@ -66,17 +44,18 @@ static const uint kNoMember = 0xFFFFFFFFu;
 // Last frame's output of this target (temporal reprojection).
 [[vk::binding(0, 2)]] Texture2D prevLight : register(t0, space2);        // rgb: averaged light, a: frames averaged
 [[vk::binding(1, 2)]] Texture2D prevNormalDepth : register(t1, space2);
-// Set when a tracked ray crosses a moving person's bounds in front of what it
-// hit: that pixel may change next frame, so it keeps a short history.
-static bool gTrackCrowd = false;
-static bool gCrowdTouched = false;
-static bool gCrowdReflected = false; // the same, seen in a reflection
-// Secondary rays (shadows, bounces) see each body part as one box in its rest
-// pose, moved by the current pose, instead of its triangles: a proxy, like
-// the simplified scenes games trace for indirect light. Camera rays and
-// reflections stay exact.
-static bool gCrowdProxy = false;
-static const uint kProxyTri = 0xFFFFFFFEu;
+// What a ray looks for: pass these to trace(), combined with |.
+static const uint kRayClosestHit = 0;   // the nearest surface (camera rays, bounces, reflections)
+static const uint kRayAnyHit = 1;       // stop at the first surface found (shadow rays)
+static const uint kRaySkipSprites = 2;  // pass through sprite cards (probe captures draw them separately)
+// Bounce rays see each crowd body part as one box (its rest-pose bounds, moved
+// by the current pose) instead of its triangles: a proxy, like the simplified
+// scenes games trace for indirect light. Camera rays and reflections stay exact.
+static const uint kRayCrowdProxies = 4;
+// Report (Hit.crossedCrowd) when the ray passes a person's box in front of what
+// it hit: that pixel may change next frame, so it keeps a short history.
+static const uint kRayTrackCrowd = 8;
+static const uint kProxyTri = 0xFFFFFFFEu; // Hit.tri of a proxy hit
 
 struct VsOut {
   float4 position : SV_Position;
@@ -106,25 +85,24 @@ uint pcg(inout uint state) {
 }
 float rand(inout uint state) { return float(pcg(state) >> 8) * (1.0 / 16777216.0); }
 
-int flagsOf(Triangle t) { return int(t.uv2Flags.z); }
-float3 faceNormal(Triangle t) { return normalize(cross(t.e1.xyz, t.e2.xyz)); }
+float3 faceNormal(Triangle t) { return normalize(cross(t.e1, t.e2)); }
 
 // Integer texel coordinate of a point on the triangle (same mapping as mesh.hlsl).
 float2 texelAt(Triangle t, float3 pos, float u, float v) {
-  if ((flagsOf(t) & 1) != 0) {
+  if ((t.flags & kTriWorldTexels) != 0) {
     float3 a = abs(faceNormal(t));
     float2 plane = a.y >= a.x && a.y >= a.z ? pos.xz : (a.x >= a.z ? float2(-pos.z, -pos.y) : float2(pos.x, -pos.y));
-    return floor(plane * data.lightInfo.y);
+    return floor(plane * data.texelsPerUnit);
   }
-  float2 uv = t.uv01.xy * (1.0 - u - v) + t.uv01.zw * u + t.uv2Flags.xy * v;
-  return floor(uv * t.atlas.zw);
+  float2 uv = t.uv0 * (1.0 - u - v) + t.uv1 * u + t.uv2 * v;
+  return floor(uv * t.atlasSize);
 }
 
 // Linear surface color at barycentrics (u, v): the material color times the
 // interpolated vertex colors, as mesh.hlsl does (vertex colors are sRGB).
 float3 surfaceColor(Triangle t, float u, float v) {
   float3 c[3];
-  float packed[3] = {t.v0.w, t.e1.w, t.e2.w};
+  float packed[3] = {t.packedColor0, t.packedColor1, t.packedColor2};
   for (int k = 0; k < 3; k++) {
     uint bits = uint(packed[k]);
     c[k] = pow(float3(bits & 255u, (bits >> 8) & 255u, (bits >> 16) & 255u) / 255.0, 2.2);
@@ -134,9 +112,9 @@ float3 surfaceColor(Triangle t, float u, float v) {
 
 // Unfiltered, repeating lookup of the triangle's texture inside the atlas.
 float4 texelColor(Triangle t, float2 texel) {
-  if ((flagsOf(t) & 4) == 0) return float4(1, 1, 1, 1);
-  float2 wrapped = texel - floor(texel / t.atlas.zw) * t.atlas.zw;
-  return atlasTexture.Load(int3(int2(t.atlas.xy + wrapped), 0));
+  if ((t.flags & kTriTextured) == 0) return float4(1, 1, 1, 1);
+  float2 wrapped = texel - floor(texel / t.atlasSize) * t.atlasSize;
+  return atlasTexture.Load(int3(int2(t.atlasOrigin + wrapped), 0));
 }
 
 struct Hit {
@@ -145,6 +123,7 @@ struct Hit {
   float u, v;
   uint member; // crowd person hit, or kNoMember
   uint bone;
+  bool crossedCrowd; // kRayTrackCrowd: a person's box lies in front of the hit
 };
 
 // Entry distance into the box, or a huge number on a miss.
@@ -160,7 +139,7 @@ float boxEntry(float3 origin, float3 invDir, float3 bmin, float3 bmax, float tMa
 // One rest-pose part: the ray is already in that part's rest space. A rigid
 // map keeps the ray straight and keeps its parameter t, so hits compare
 // directly with the rest of the scene.
-bool tracePart(uint root, float3 origin, float3 dir, bool anyHit, inout Hit hit, uint member, uint bone) {
+bool tracePart(uint root, float3 origin, float3 dir, uint rayFlags, inout Hit hit, uint member, uint bone) {
   float3 invDir = 1.0 / dir;
   uint stack[16];
   int sp = 0;
@@ -168,25 +147,25 @@ bool tracePart(uint root, float3 origin, float3 dir, bool anyHit, inout Hit hit,
   stack[sp++] = root;
   while (sp > 0) {
     BvhNode node = crowdNodes[stack[--sp]];
-    if (boxEntry(origin, invDir, node.minLeft.xyz, node.maxCount.xyz, hit.t) > 1e29) continue;
-    uint first = asuint(node.minLeft.w), count = asuint(node.maxCount.w);
+    if (boxEntry(origin, invDir, node.boxMin, node.boxMax, hit.t) > 1e29) continue;
+    uint first = node.leftFirst, count = node.count;
     if (count == 0) {
       if (sp < 14) { stack[sp++] = first + 1; stack[sp++] = first; }
       continue;
     }
     for (uint i = first; i < first + count; i++) {
       CrowdTri tri = crowdTris[i];
-      float3 p = cross(dir, tri.e2.xyz);
-      float det = dot(tri.e1.xyz, p);
+      float3 p = cross(dir, tri.e2);
+      float det = dot(tri.e1, p);
       if (abs(det) < 1e-12) continue;
       float inv = 1.0 / det;
-      float3 s = origin - tri.v0.xyz;
+      float3 s = origin - tri.v0;
       float u = dot(s, p) * inv;
       if (u < 0.0 || u > 1.0) continue;
-      float3 q = cross(s, tri.e1.xyz);
+      float3 q = cross(s, tri.e1);
       float v = dot(dir, q) * inv;
       if (v < 0.0 || u + v > 1.0) continue;
-      float t = dot(tri.e2.xyz, q) * inv;
+      float t = dot(tri.e2, q) * inv;
       if (t <= 1e-4 || t >= hit.t) continue;
       hit.t = t;
       hit.tri = i;
@@ -195,7 +174,7 @@ bool tracePart(uint root, float3 origin, float3 dir, bool anyHit, inout Hit hit,
       hit.member = member;
       hit.bone = bone;
       found = true;
-      if (anyHit) return true;
+      if ((rayFlags & kRayAnyHit) != 0) return true;
     }
   }
   return found;
@@ -212,7 +191,7 @@ uint crowdBoneBox(CrowdAnim anim, uint bone) {
   return uint(crowd.bounds.z) + (((anim.model * clips + anim.clipA) * clips + anim.clipB) * kCrowdBones + bone) * 2u;
 }
 
-bool traceMember(uint mi, float3 origin, float3 dir, bool anyHit, inout Hit hit) {
+bool traceMember(uint mi, float3 origin, float3 dir, uint rayFlags, inout Hit hit) {
   CrowdMember m = crowdMembers[mi];
   float invScale = 1.0 / m.posScale.w;
   float3 oc = crowdDirToCharacter(m, origin - m.posScale.xyz) * invScale;
@@ -229,9 +208,9 @@ bool traceMember(uint mi, float3 origin, float3 dir, bool anyHit, inout Hit hit)
     uint box = crowdBoneBox(anim, bone);
     float tBox = boxEntry(oc, invDc, crowdTable[box].xyz, crowdTable[box + 1u].xyz, hit.t);
     if (tBox > 1e29) continue;
-    if (anyHit || gCrowdProxy) {
-      // Secondary rays stop at the box itself (a proxy, see gCrowdProxy). A
-      // ray starting inside it (leaving this body part) passes through.
+    if ((rayFlags & (kRayAnyHit | kRayCrowdProxies)) != 0) {
+      // Shadow and bounce rays stop at the box itself (a proxy, see
+      // kRayCrowdProxies). A ray starting inside it (leaving this part) passes through.
       if (tBox > 1e-4) {
         hit.t = tBox;
         hit.tri = kProxyTri;
@@ -239,16 +218,16 @@ bool traceMember(uint mi, float3 origin, float3 dir, bool anyHit, inout Hit hit)
         hit.member = mi;
         hit.bone = bone;
         found = true;
-        if (anyHit) return true;
+        if ((rayFlags & kRayAnyHit) != 0) return true;
       }
       continue;
     }
     CrowdPose p = crowdBonePose(crowdTable, crowd, anim, bone);
     float4 inverse = float4(-p.q.xyz, p.q.w);
     float3 orr = quatRotate(inverse, oc - p.t), drr = quatRotate(inverse, dc);
-    if (tracePart(asuint(part.x), orr, drr, anyHit, hit, mi, bone)) {
+    if (tracePart(asuint(part.x), orr, drr, rayFlags, hit, mi, bone)) {
       found = true;
-      if (anyHit) return true;
+      if ((rayFlags & kRayAnyHit) != 0) return true;
     }
   }
   return found;
@@ -256,7 +235,7 @@ bool traceMember(uint mi, float3 origin, float3 dir, bool anyHit, inout Hit hit)
 
 // Both top levels: seated people (built once over pose-conservative boxes)
 // and the moving actors (rebuilt every frame on the CPU).
-bool traceCrowd(float3 origin, float3 dir, bool anyHit, inout Hit hit) {
+bool traceCrowd(float3 origin, float3 dir, uint rayFlags, inout Hit hit) {
   if (crowd.time.y < 0.5) return false;
   float3 invDir = 1.0 / dir;
   bool found = false;
@@ -267,7 +246,7 @@ bool traceCrowd(float3 origin, float3 dir, bool anyHit, inout Hit hit) {
     float stackT[32];
     int sp = 0;
     BvhNode r = crowdNodes[root];
-    float tr = boxEntry(origin, invDir, r.minLeft.xyz, r.maxCount.xyz, hit.t);
+    float tr = boxEntry(origin, invDir, r.boxMin, r.boxMax, hit.t);
     if (tr > 1e29) continue;
     stack[sp] = root;
     stackT[sp++] = tr;
@@ -275,11 +254,11 @@ bool traceCrowd(float3 origin, float3 dir, bool anyHit, inout Hit hit) {
       sp--;
       if (stackT[sp] > hit.t) continue;
       BvhNode node = crowdNodes[stack[sp]];
-      uint first = asuint(node.minLeft.w), count = asuint(node.maxCount.w);
+      uint first = node.leftFirst, count = node.count;
       if (count == 0) {
         BvhNode a = crowdNodes[first], b = crowdNodes[first + 1];
-        float ta = boxEntry(origin, invDir, a.minLeft.xyz, a.maxCount.xyz, hit.t);
-        float tb = boxEntry(origin, invDir, b.minLeft.xyz, b.maxCount.xyz, hit.t);
+        float ta = boxEntry(origin, invDir, a.boxMin, a.boxMax, hit.t);
+        float tb = boxEntry(origin, invDir, b.boxMin, b.boxMax, hit.t);
         uint na = first, nb = first + 1;
         if (tb < ta) {
           float tt = ta; ta = tb; tb = tt;
@@ -289,11 +268,11 @@ bool traceCrowd(float3 origin, float3 dir, bool anyHit, inout Hit hit) {
         if (ta < 1e29 && sp < 31) { stack[sp] = na; stackT[sp++] = ta; }
         continue;
       }
-      if (gTrackCrowd) gCrowdTouched = true; // this person's box lies in front of the closest hit so far
+      if ((rayFlags & kRayTrackCrowd) != 0) hit.crossedCrowd = true; // this person's box lies in front of the closest hit so far
       for (uint i = first; i < first + count; i++) {
-        if (traceMember(i, origin, dir, anyHit, hit)) {
+        if (traceMember(i, origin, dir, rayFlags, hit)) {
           found = true;
-          if (anyHit) return true;
+          if ((rayFlags & kRayAnyHit) != 0) return true;
         }
       }
     }
@@ -301,15 +280,16 @@ bool traceCrowd(float3 origin, float3 dir, bool anyHit, inout Hit hit) {
   return found;
 }
 
-// Closest hit, or any hit when `anyHit` is set (shadow rays). `skipSprites`
-// ignores sprite cards (probe captures: sprites are drawn separately).
-bool trace(float3 origin, float3 dir, float tMax, bool anyHit, out Hit hit, bool skipSprites = false) {
+// Traces one ray through the scene triangles and the crowd. `rayFlags`: the
+// kRay* constants above. Returns whether anything was hit before tMax.
+bool trace(float3 origin, float3 dir, float tMax, uint rayFlags, out Hit hit) {
   hit.t = tMax;
   hit.tri = 0;
   hit.u = 0;
   hit.v = 0;
   hit.member = kNoMember;
   hit.bone = 0;
+  hit.crossedCrowd = false;
   bool found = false;
   float3 invDir = 1.0 / dir;
   // Front to back: the nearer child first, so closest hits shrink hit.t early
@@ -321,7 +301,7 @@ bool trace(float3 origin, float3 dir, float tMax, bool anyHit, out Hit hit, bool
   BvhNode root = nodes[0];
   stack[0] = 0;
   stackT[0] = 0.0;
-  if (boxEntry(origin, invDir, root.minLeft.xyz, root.maxCount.xyz, hit.t) <= 1e29) {
+  if (boxEntry(origin, invDir, root.boxMin, root.boxMax, hit.t) <= 1e29) {
     stack[sp] = 0;
     stackT[sp++] = 0.0;
   }
@@ -329,12 +309,12 @@ bool trace(float3 origin, float3 dir, float tMax, bool anyHit, out Hit hit, bool
     sp--;
     if (stackT[sp] > hit.t) continue;
     BvhNode node = nodes[stack[sp]];
-    uint first = asuint(node.minLeft.w);
-    uint count = asuint(node.maxCount.w);
+    uint first = node.leftFirst;
+    uint count = node.count;
     if (count == 0) {
       BvhNode a = nodes[first], b = nodes[first + 1];
-      float ta = boxEntry(origin, invDir, a.minLeft.xyz, a.maxCount.xyz, hit.t);
-      float tb = boxEntry(origin, invDir, b.minLeft.xyz, b.maxCount.xyz, hit.t);
+      float ta = boxEntry(origin, invDir, a.boxMin, a.boxMax, hit.t);
+      float tb = boxEntry(origin, invDir, b.boxMin, b.boxMax, hit.t);
       uint na = first, nb = first + 1;
       if (tb < ta) { // a = nearer
         float tt = ta; ta = tb; tb = tt;
@@ -347,36 +327,36 @@ bool trace(float3 origin, float3 dir, float tMax, bool anyHit, out Hit hit, bool
     for (uint i = first; i < first + count; i++) {
       Triangle tri = triangles[i];
       // Moller-Trumbore
-      float3 p = cross(dir, tri.e2.xyz);
-      float det = dot(tri.e1.xyz, p);
+      float3 p = cross(dir, tri.e2);
+      float det = dot(tri.e1, p);
       if (abs(det) < 1e-9) continue;
       float inv = 1.0 / det;
-      float3 s = origin - tri.v0.xyz;
+      float3 s = origin - tri.v0;
       float u = dot(s, p) * inv;
       if (u < 0.0 || u > 1.0) continue;
-      float3 q = cross(s, tri.e1.xyz);
+      float3 q = cross(s, tri.e1);
       float v = dot(dir, q) * inv;
       if (v < 0.0 || u + v > 1.0) continue;
-      float t = dot(tri.e2.xyz, q) * inv;
+      float t = dot(tri.e2, q) * inv;
       if (t <= 1e-4 || t >= hit.t) continue;
-      if (skipSprites && (flagsOf(tri) & 2) != 0) continue;
+      if ((rayFlags & kRaySkipSprites) != 0 && (tri.flags & kTriSprite) != 0) continue;
       // Sprites: transparent texels let the ray through.
-      if ((flagsOf(tri) & 2) != 0 && texelColor(tri, texelAt(tri, origin + dir * t, u, v)).a < 0.5) continue;
+      if ((tri.flags & kTriSprite) != 0 && texelColor(tri, texelAt(tri, origin + dir * t, u, v)).a < 0.5) continue;
       hit.t = t;
       hit.tri = i;
       hit.u = u;
       hit.v = v;
       found = true;
-      if (anyHit) return true;
+      if ((rayFlags & kRayAnyHit) != 0) return true;
     }
   }
-  if (traceCrowd(origin, dir, anyHit, hit)) found = true;
+  if (traceCrowd(origin, dir, rayFlags, hit)) found = true;
   return found;
 }
 
 
 float3 shadingNormal(Triangle tri, Hit hit, float3 dir) {
-  float3 n = normalize(tri.n0.xyz * (1.0 - hit.u - hit.v) + tri.n1.xyz * hit.u + tri.n2.xyz * hit.v);
+  float3 n = normalize(tri.n0 * (1.0 - hit.u - hit.v) + tri.n1 * hit.u + tri.n2 * hit.v);
   return dot(n, dir) > 0.0 ? -n : n;
 }
 
@@ -389,11 +369,11 @@ float3 cosineSample(float3 n, inout uint rng) {
 
 // Moves a point on the triangle to the centre of the texture texel it lies in.
 float3 snapToTexel(Triangle t, float3 pos, float2 texel) {
-  if ((flagsOf(t) & 1) != 0) {
+  if ((t.flags & kTriWorldTexels) != 0) {
     float3 n = faceNormal(t);
     float3 a = abs(n);
-    float2 c = (texel + 0.5) / data.lightInfo.y;
-    float3 v0 = t.v0.xyz;
+    float2 c = (texel + 0.5) / data.texelsPerUnit;
+    float3 v0 = t.v0;
     if (a.y >= a.x && a.y >= a.z) {
       pos.x = c.x;
       pos.z = c.y;
@@ -410,13 +390,13 @@ float3 snapToTexel(Triangle t, float3 pos, float2 texel) {
     return pos;
   }
   // UV-mapped: find the barycentric coordinates of the texel centre.
-  float2 target = (texel + 0.5) / t.atlas.zw - t.uv01.xy;
-  float2 d1 = t.uv01.zw - t.uv01.xy, d2 = t.uv2Flags.xy - t.uv01.xy;
+  float2 target = (texel + 0.5) / t.atlasSize - t.uv0;
+  float2 d1 = t.uv1 - t.uv0, d2 = t.uv2 - t.uv0;
   float det = d1.x * d2.y - d1.y * d2.x;
   if (abs(det) < 1e-12) return pos;
   float u = (target.x * d2.y - target.y * d2.x) / det;
   float v = (d1.x * target.y - d1.y * target.x) / det;
-  return t.v0.xyz + t.e1.xyz * u + t.e2.xyz * v;
+  return t.v0 + t.e1 * u + t.e2 * v;
 }
 
 // What a ray hit, ready to shade: scene triangles and crowd people alike.
@@ -434,7 +414,7 @@ struct Surface {
 // With `snap`, the point moves to the centre of its rest-space texel (texels
 // projected along the triangle's dominant axis), so lighting pixels stick to
 // the body however it bends.
-// A proxy hit (see gCrowdProxy): the face of the bone's box, in the person's main color.
+// A proxy hit (see kRayCrowdProxies): the face of the bone's box, in the person's main color.
 Surface crowdProxySurface(Hit h, float3 origin, float3 dir) {
   CrowdMember m = crowdMembers[h.member];
   uint box = crowdBoneBox(crowdAnim(crowdTable, crowd, m), h.bone);
@@ -463,15 +443,15 @@ Surface crowdSurface(Hit h, float3 dir, bool snap) {
   CrowdTri tri = crowdTris[h.tri];
   CrowdPose p = crowdPose(crowdTable, crowd, m, h.bone);
   float u = h.u, v = h.v;
-  float3 rest = tri.v0.xyz + tri.e1.xyz * u + tri.e2.xyz * v;
+  float3 rest = tri.v0 + tri.e1 * u + tri.e2 * v;
   Surface s;
   s.seeded = false;
   s.seed = 0;
   s.seedLow = 0;
-  if (snap && data.lightInfo.z > 0.5) {
-    float3 fn = cross(tri.e1.xyz, tri.e2.xyz);
+  if (snap && data.texelLightingOn != 0) {
+    float3 fn = cross(tri.e1, tri.e2);
     float3 a = abs(fn);
-    float tpu = data.lightInfo.y * 1.0;
+    float tpu = data.texelsPerUnit * 1.0;
     int axis = a.y >= a.x && a.y >= a.z ? 1 : (a.x >= a.z ? 0 : 2);
     float3 c = rest;
     int2 texel;
@@ -479,23 +459,23 @@ Surface crowdSurface(Hit h, float3 dir, bool snap) {
     else if (axis == 0) { texel = int2(floor(rest.zy * tpu)); c.zy = (float2(texel) + 0.5) / tpu; c.x = tri.v0.x - (fn.y * (c.y - tri.v0.y) + fn.z * (c.z - tri.v0.z)) / fn.x; }
     else { texel = int2(floor(rest.xy * tpu)); c.xy = (float2(texel) + 0.5) / tpu; c.z = tri.v0.z - (fn.x * (c.x - tri.v0.x) + fn.y * (c.y - tri.v0.y)) / fn.z; }
     // Barycentrics of the texel centre, kept inside the triangle.
-    float3 d = c - tri.v0.xyz;
-    float d11 = dot(tri.e1.xyz, tri.e1.xyz), d12 = dot(tri.e1.xyz, tri.e2.xyz), d22 = dot(tri.e2.xyz, tri.e2.xyz);
-    float b1 = dot(d, tri.e1.xyz), b2 = dot(d, tri.e2.xyz), den = d11 * d22 - d12 * d12;
+    float3 d = c - tri.v0;
+    float d11 = dot(tri.e1, tri.e1), d12 = dot(tri.e1, tri.e2), d22 = dot(tri.e2, tri.e2);
+    float b1 = dot(d, tri.e1), b2 = dot(d, tri.e2), den = d11 * d22 - d12 * d12;
     if (abs(den) > 1e-20) {
       u = saturate((d22 * b1 - d12 * b2) / den);
       v = saturate((d11 * b2 - d12 * b1) / den);
       if (u + v > 1.0) { float k = 1.0 / (u + v); u *= k; v *= k; }
-      rest = tri.v0.xyz + tri.e1.xyz * u + tri.e2.xyz * v;
+      rest = tri.v0 + tri.e1 * u + tri.e2 * v;
     }
     s.seeded = true;
     s.seed = pcgHash(uint(texel.x) * 73856093u ^ uint(texel.y) * 19349663u ^ (h.member * 9u + h.bone) * 83492791u ^ uint(axis));
   }
-  float3 nRest = normalize(tri.n0.xyz * (1.0 - u - v) + tri.n1.xyz * u + tri.n2.xyz * v);
+  float3 nRest = normalize(tri.n0 * (1.0 - u - v) + tri.n1 * u + tri.n2 * v);
   s.pos = crowdToWorld(m, quatRotate(p.q, rest) + p.t);
   s.n = crowdDirToWorld(m, quatRotate(p.q, nRest));
   if (dot(s.n, dir) > 0.0) s.n = -s.n;
-  s.albedo = crowdColor(tri.v0.w, m);
+  s.albedo = crowdColor(tri.colorCode, m);
   s.emission = 0;
   s.reflectivity = 0;
   s.roughness = 0;
@@ -512,14 +492,14 @@ Surface describe(Hit h, float3 origin, float3 dir, bool snap) {
   float2 texel = texelAt(tri, s.pos, h.u, h.v);
   float3 tex = texelColor(tri, texel).rgb;
   s.albedo = surfaceColor(tri, h.u, h.v) * tex;
-  s.emission = tri.emissive.rgb * tex; // emissive textures (screens, ribbon boards) glow in their own colors
-  s.reflectivity = tri.emissive.w;
-  s.roughness = tri.uv2Flags.w;
-  s.sprite = (flagsOf(tri) & 2) != 0;
+  s.emission = tri.emissive * tex; // emissive textures (screens, ribbon boards) glow in their own colors
+  s.reflectivity = tri.reflectivity;
+  s.roughness = tri.roughness;
+  s.sprite = (tri.flags & kTriSprite) != 0;
   s.seeded = false;
   s.seed = 0;
   s.seedLow = 0;
-  if (snap && (flagsOf(tri) & 4) != 0 && data.lightInfo.z > 0.5) {
+  if (snap && (tri.flags & kTriTextured) != 0 && data.texelLightingOn != 0) {
     s.pos = snapToTexel(tri, s.pos, texel);
     s.seeded = true;
     s.seed = (asuint(s.pos.x) * 73856093u) ^ (asuint(s.pos.y) * 19349663u);
@@ -535,7 +515,7 @@ uint pickLight(float r, uint count) {
   uint lo = 0, hi = count - 1;
   while (lo < hi) {
     uint mid = (lo + hi) / 2;
-    if (lights[mid].z < r) lo = mid + 1;
+    if (lights[mid].cumulativeProbability < r) lo = mid + 1;
     else hi = mid;
   }
   return lo;
@@ -546,30 +526,30 @@ uint pickLight(float r, uint count) {
 // toon bands on the first hit, as in the raster path.
 float3 directLight(float3 pos, float3 n, bool sprite, bool bandIt, inout uint rng) {
   float3 radiance = 0;
-  float bands = data.params.w;
-  float3 offset = (sprite ? data.lightDir.xyz * 0.75 : n * 1e-3);
-  float ndl = sprite ? 0.8 : dot(n, data.lightDir.xyz);
+  float bands = float(data.toonBands);
+  float3 offset = (sprite ? data.sunDirection * 0.75 : n * 1e-3);
+  float ndl = sprite ? 0.8 : dot(n, data.sunDirection);
   if (ndl > 0.0) {
     Hit sh;
-    if (!trace(pos + offset, data.lightDir.xyz, 1e30, true, sh)) {
+    if (!trace(pos + offset, data.sunDirection, 1e30, kRayAnyHit, sh)) {
       float direct = ndl;
       if (bandIt && bands > 0.5 && !sprite) direct = ceil(ndl * bands - 0.001) / bands;
-      radiance += data.lightColor.rgb * direct * 0.318;
+      radiance += data.sunColor * direct * 0.318;
     }
   }
   // Up to 4 point lights: every one is shadow-tested. More (an arena's
   // floods): one is picked, in proportion to how much it could add here,
   // and divided by that probability. Shadow rays are the cost, not the lights.
-  int lampCount = int(data.pointInfo.x);
+  int lampCount = int(data.pointLightCount);
   int firstLamp = 0, lastLamp = lampCount;
   float lampWeight = 1.0;
   if (lampCount > 4) {
     float weights[8];
     float sum = 0.0;
     for (int k = 0; k < lampCount; k++) {
-      float d = length(data.pointPosition[k].xyz - pos);
-      float f = saturate(1.0 - d / data.pointPosition[k].w);
-      weights[k] = f * f * dot(data.pointColor[k].rgb, float3(0.2126, 0.7152, 0.0722)) + 1e-6;
+      float d = length(data.pointLights[k].position - pos);
+      float f = saturate(1.0 - d / data.pointLights[k].range);
+      weights[k] = f * f * dot(data.pointLights[k].color, float3(0.2126, 0.7152, 0.0722)) + 1e-6;
       sum += weights[k];
     }
     float r = rand(rng) * sum;
@@ -583,26 +563,26 @@ float3 directLight(float3 pos, float3 n, bool sprite, bool bandIt, inout uint rn
     lampWeight = sum / weights[pick];
   }
   for (int k = firstLamp; k < lastLamp; k++) {
-    float3 toLamp = data.pointPosition[k].xyz - pos;
+    float3 toLamp = data.pointLights[k].position - pos;
     float dist = length(toLamp);
-    float fade = saturate(1.0 - dist / data.pointPosition[k].w);
+    float fade = saturate(1.0 - dist / data.pointLights[k].range);
     if (fade <= 0.0) continue;
     toLamp /= max(dist, 1e-4);
     float facing = sprite ? 0.8 : dot(n, toLamp);
     if (facing <= 0.0) continue;
     Hit lh;
-    if (trace(pos + (sprite ? toLamp * 0.75 : n * 1e-3), toLamp, max(dist - (sprite ? 0.76 : 2e-3), 1e-3), true, lh)) continue;
+    if (trace(pos + (sprite ? toLamp * 0.75 : n * 1e-3), toLamp, max(dist - (sprite ? 0.76 : 2e-3), 1e-3), kRayAnyHit, lh)) continue;
     float amount = facing * fade * fade;
     if (bandIt && bands > 0.5 && !sprite) amount = ceil(amount * bands - 0.001) / bands;
-    radiance += data.pointColor[k].rgb * amount * 0.318 * lampWeight;
+    radiance += data.pointLights[k].color * amount * 0.318 * lampWeight;
   }
-  uint lightCount = uint(data.lightInfo.x);
+  uint lightCount = data.emissiveTriangleCount;
   if (lightCount > 0) {
-    float4 light = lights[pickLight(rand(rng), lightCount)];
-    Triangle lt = triangles[asuint(light.x)];
+    EmissiveTriangle light = lights[pickLight(rand(rng), lightCount)];
+    Triangle lt = triangles[light.triangleIndex];
     float su = sqrt(rand(rng));
     float bv = rand(rng) * su;
-    float3 lp = lt.v0.xyz + lt.e1.xyz * (1.0 - su) + lt.e2.xyz * bv; // uniform point on the triangle
+    float3 lp = lt.v0 + lt.e1 * (1.0 - su) + lt.e2 * bv; // uniform point on the triangle
     float3 toLight = lp - pos;
     float dist2 = max(dot(toLight, toLight), 1e-4);
     float dist = sqrt(dist2);
@@ -611,9 +591,9 @@ float3 directLight(float3 pos, float3 n, bool sprite, bool bandIt, inout uint rn
     float cosLight = abs(dot(faceNormal(lt), toLight));
     if (cosSurface > 0.0 && cosLight > 0.0) {
       Hit lh;
-      if (!trace(pos + (sprite ? toLight * 0.75 : n * 1e-3), toLight, dist - (sprite ? 0.76 : 2e-3), true, lh)) {
-        float3 glow = lt.emissive.rgb * texelColor(lt, texelAt(lt, lp, 1.0 - su, bv)).rgb;
-        radiance += glow * (cosSurface * cosLight / dist2 * light.y / light.w * 0.318);
+      if (!trace(pos + (sprite ? toLight * 0.75 : n * 1e-3), toLight, dist - (sprite ? 0.76 : 2e-3), kRayAnyHit, lh)) {
+        float3 glow = lt.emissive * texelColor(lt, texelAt(lt, lp, 1.0 - su, bv)).rgb;
+        radiance += glow * (cosSurface * cosLight / dist2 * light.area / light.probability * 0.318);
       }
     }
   }
@@ -628,16 +608,18 @@ FsOut fsMain(VsOut i) {
   float3 dir = normalize(farP.xyz / farP.w - origin);
 
   FsOut o;
-  uint frame = uint(data.params.x);
+  uint frame = data.frameIndex;
   o.color = float4(0, 0, 0, 0);
   o.normalDepth = float4(0, 1, 0, 10000.0);
   o.albedo = float4(0, 0, 0, 0);
   o.emission = float4(0, 0, 0, 0);
 
-  gTrackCrowd = true;
   Hit primary;
-  bool hitSomething = trace(origin, dir, 1e30, false, primary, data.lightInfo.w > 0.5);
+  uint primaryFlags = kRayClosestHit | kRayTrackCrowd | (data.primaryRaysSkipSprites != 0 ? kRaySkipSprites : 0u);
+  bool hitSomething = trace(origin, dir, 1e30, primaryFlags, primary);
   if (!hitSomething) return o; // sky: filled in by the present pass
+  bool crowdInFront = primary.crossedCrowd;   // a moving person may cover this pixel next frame
+  bool crowdInReflection = false;              // set below if a moving person shows in the reflection
   Surface ps = describe(primary, origin, dir, true);
   // Depth of the real hit, not of the texel centre: world-pixel splats are placed from it.
   o.normalDepth = float4(ps.n, -mul(data.view, float4(origin + dir * primary.t, 1.0)).z);
@@ -649,8 +631,8 @@ FsOut fsMain(VsOut i) {
   // from the same point with the same random numbers, so they agree exactly.
   if (ps.seeded) rng = ps.seed ^ (ps.seedLow + frame * 26699u + 1u);
 
-  int spp = max(1, int(data.params.y));
-  int bounces = max(1, int(data.params.z));
+  int spp = max(1, int(data.samplesPerPixel));
+  int bounces = max(1, int(data.bounces));
   float3 total = 0;
   for (int s = 0; s < spp; s++) {
     // Every sample restarts at the primary hit: no anti-aliasing on purpose, the
@@ -663,14 +645,11 @@ FsOut fsMain(VsOut i) {
       // surfaces comes from sampling the emissive triangles. Counting it on
       // bounce hits as well would double it (and brings back sparkles).
       throughput *= surf.albedo;
-      gTrackCrowd = false;
       radiance += throughput * directLight(surf.pos, surf.n, surf.sprite, b == 0, rng);
-      float3 offset = (surf.sprite ? data.lightDir.xyz * 0.75 : surf.n * 1e-3);
-      float3 next = cosineSample(surf.sprite ? data.lightDir.xyz : surf.n, rng);
+      float3 offset = (surf.sprite ? data.sunDirection * 0.75 : surf.n * 1e-3);
+      float3 next = cosineSample(surf.sprite ? data.sunDirection : surf.n, rng);
       Hit h;
-      gCrowdProxy = true;
-      bool bounced = trace(surf.pos + offset, next, 1e30, false, h);
-      gCrowdProxy = false;
+      bool bounced = trace(surf.pos + offset, next, 1e30, kRayClosestHit | kRayCrowdProxies, h);
       if (!bounced) {
         radiance += throughput * skyRadiance(data.atmosphere, next, false);
         break;
@@ -693,16 +672,12 @@ FsOut fsMain(VsOut i) {
     float3 jitter = float3(rand(rng), rand(rng), rand(rng)) * 2.0 - 1.0;
     float3 rr = normalize(r + jitter * ps.roughness);
     if (dot(rr, ps.n) <= 0.0) rr = r;
-    bool direct = gCrowdTouched;
-    gTrackCrowd = true; // a reflected person moves too
     Hit rh;
     float3 reflected;
-    bool reflectedHit = trace(ps.pos + ps.n * 1e-3, rr, 1e30, false, rh);
-    gCrowdReflected = gCrowdTouched && !direct;
-    gCrowdTouched = direct;
+    bool reflectedHit = trace(ps.pos + ps.n * 1e-3, rr, 1e30, kRayClosestHit | kRayTrackCrowd, rh); // a reflected person moves too
+    crowdInReflection = rh.crossedCrowd && !crowdInFront;
     if (reflectedHit) {
       Surface rs = describe(rh, ps.pos + ps.n * 1e-3, rr, false);
-      gTrackCrowd = false;
       reflected = rs.emission + rs.albedo * directLight(rs.pos, rs.n, rs.sprite, false, rng);
     } else {
       reflected = skyRadiance(data.atmosphere, rr, false);
@@ -718,12 +693,12 @@ FsOut fsMain(VsOut i) {
   float3 hitPoint = origin + dir * primary.t; // the real hit, not the texel centre
   float n = 0.0;
   float3 history = 0;
-  if (data.reproject.x > 0.5) {
+  if (data.reuseHistory != 0) {
     float4 c = mul(data.prevViewProj, float4(hitPoint, 1.0));
     if (c.w > 1e-6) {
       float2 ndcPrev = c.xy / c.w;
-      float2 px = data.viewport.xy + float2(ndcPrev.x * 0.5 + 0.5, 0.5 - ndcPrev.y * 0.5) * data.viewport.zw;
-      if (all(px >= data.viewport.xy) && all(px < data.viewport.xy + data.viewport.zw)) {
+      float2 px = data.viewportOrigin + float2(ndcPrev.x * 0.5 + 0.5, 0.5 - ndcPrev.y * 0.5) * data.viewportSize;
+      if (all(px >= data.viewportOrigin) && all(px < data.viewportOrigin + data.viewportSize)) {
         int3 q = int3(int2(px), 0);
         float4 was = prevNormalDepth.Load(q);
         float expected = -mul(data.prevView, float4(hitPoint, 1.0)).z;
@@ -739,11 +714,11 @@ FsOut fsMain(VsOut i) {
   // (still pixels: bounce light and shadows from people change), a moving
   // person may cover this pixel or shows in its reflection (short, so people
   // do not smear). The rest of the image still converges.
-  if (data.reproject.y > 0.0) n = min(n, data.reproject.y);
-  if (data.history.x > 0.0) n = min(n, data.history.x);
-  if (gCrowdReflected) n = min(n, data.history.z);
-  if (gCrowdTouched) n = min(n, data.history.y);
-  n = min(n, data.reproject.z);
+  if (data.cutHistoryTo > 0.0) n = min(n, data.cutHistoryTo);
+  if (data.historyStill > 0.0) n = min(n, data.historyStill);
+  if (crowdInReflection) n = min(n, data.historyReflected);
+  if (crowdInFront) n = min(n, data.historyMoving);
+  n = min(n, data.maxHistoryFrames);
   o.color.rgb = lerp(history, o.color.rgb, 1.0 / (n + 1.0));
   o.color.a = n + 1.0;
   return o;

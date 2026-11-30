@@ -75,9 +75,9 @@ static void testBvh() {
   std::vector<PathTracer::Triangle> tris;
   for (int i = 0; i < 1000; i++) {
     PathTracer::Triangle t{};
-    t.v0 = vec4((f32)(i % 10), (f32)((i / 10) % 10), (f32)(i / 100), 0);
-    t.e1 = vec4(0.5f, 0, 0, 0);
-    t.e2 = vec4(0, 0.5f, 0, 0);
+    t.v0 = vec3((f32)(i % 10), (f32)((i / 10) % 10), (f32)(i / 100));
+    t.e1 = vec3(0.5f, 0, 0);
+    t.e2 = vec3(0, 0.5f, 0);
     tris.push_back(t);
   }
   std::vector<PathTracer::Node> nodes;
@@ -89,13 +89,13 @@ static void testBvh() {
     stack.pop_back();
     if (n.count == 0) {
       for (u32 c : {n.leftFirst, n.leftFirst + 1}) {
-        CHECK(glm::all(glm::greaterThanEqual(nodes[c].min, n.min - 1e-4f)) && glm::all(glm::lessThanEqual(nodes[c].max, n.max + 1e-4f)));
+        CHECK(glm::all(glm::greaterThanEqual(nodes[c].boxMin, n.boxMin - 1e-4f)) && glm::all(glm::lessThanEqual(nodes[c].boxMax, n.boxMax + 1e-4f)));
         stack.push_back(c);
       }
       continue;
     }
     for (u32 i = n.leftFirst; i < n.leftFirst + n.count; i++) {
-      CHECK(glm::all(glm::greaterThanEqual(vec3(tris[i].v0), n.min - 1e-4f)));
+      CHECK(glm::all(glm::greaterThanEqual(tris[i].v0, n.boxMin - 1e-4f)));
       seen++;
     }
   }

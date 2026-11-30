@@ -3,28 +3,6 @@
 // the hard-pixel upscale with a sub-texel scroll offset for smooth camera motion.
 #include "common.hlsli"
 
-// Must match PresentData in render/renderer.cpp.
-struct PresentData {
-  float2 firstTexel;      // first visible texel of the scene image (fractional: smooth scrolling)
-  float2 visibleTexels;   // how many scene texels the output shows
-  float outlineStrength;  // how much silhouettes darken
-  float highlightStrength;// how much convex creases brighten
-  float exposure;
-  uint outlinesOn;
-  float3 cameraRight;     // world space
-  float texelSizeOrtho;   // world units per texel (orthographic camera, else 0)
-  float3 cameraUp;
-  float texelSizePerDepth;// world units per texel per unit of depth (perspective camera, else 0)
-  float3 cameraForward;
-  float padding0;
-  uint paletteColorCount; // 0 = no palette snap
-  float ditherAmount;
-  uint worldPixels;       // 1 = geometry colors arrive finished (world-pixel mode)
-  uint skyPixelSize;      // screen pixels per sky pixel
-  float4 palette[64];     // sRGB colors (rgb)
-  float4x4 invViewProj;   // of the projection the scene targets were drawn with
-  Atmosphere atmosphere;
-};
 
 [[vk::binding(0, 0)]] ConstantBuffer<PresentData> data : register(b0, space0);
 [[vk::binding(1, 0)]] Texture2D colorTexture : register(t1, space0);
