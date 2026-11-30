@@ -173,6 +173,9 @@ public:
           case BindingType::StorageBuffer: p.slot[g][b] = (u8)nextBuffer++; break;
           case BindingType::Texture: p.slot[g][b] = (u8)nextTexture++; break;
           case BindingType::Sampler: p.slot[g][b] = (u8)nextSampler++; break;
+          case BindingType::AccelerationStructure: // supportsRayQueries() is false on Metal: callers never bind one
+            ACE_ASSERT(false, "pipeline %s binds an acceleration structure, which Metal does not support", desc.name);
+            break;
           case BindingType::None: break;
         }
       }
@@ -456,6 +459,7 @@ void MetalCommandList::setBindGroup(u32 index, BindGroupHandle group, std::span<
         [enc_ setFragmentSamplerState:s atIndex:slot];
         break;
       }
+      case BindingType::AccelerationStructure: break; // never bound on Metal (see createPipeline)
       case BindingType::None: break;
     }
   }
