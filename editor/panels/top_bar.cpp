@@ -106,6 +106,7 @@ void Editor::drawTopBar() {
       if (ImGui::MenuItem("Palette", nullptr, inspectorOpen_ && rightTab_ == 2)) inspectorOpen_ = true, rightTab_ = 2;
       if (ImGui::MenuItem("Assets", modKey("J").c_str(), drawerTab_ == 0)) toggleDrawer(drawerTab_, lastDrawerTab_, 0);
       if (ImGui::MenuItem("Console", nullptr, drawerTab_ == 1)) toggleDrawer(drawerTab_, lastDrawerTab_, 1);
+      if (ImGui::MenuItem("Shaders", nullptr, drawerTab_ == 2)) toggleDrawer(drawerTab_, lastDrawerTab_, 2);
       ImGui::Separator();
       if (ImGui::MenuItem("Hide Panels", modKey("\\").c_str(), panelsHidden_)) panelsHidden_ = !panelsHidden_;
       if (ImGui::MenuItem("Orthographic", nullptr, camera_.orthographic)) camera_.orthographic = !camera_.orthographic;

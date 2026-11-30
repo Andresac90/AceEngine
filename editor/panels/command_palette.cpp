@@ -81,6 +81,7 @@ void Editor::drawCommandPalette() {
   add("Show palette", "", Icon::Image, [this] { inspectorOpen_ = true, rightTab_ = 2; });
   add("Show assets", modKey("J"), Icon::Folder, [this] { drawerTab_ = lastDrawerTab_ = 0; });
   add("Show console", "", Icon::Console, [this] { drawerTab_ = lastDrawerTab_ = 1; });
+  add("Show shaders (HLSL / graph)", "", Icon::File, [this] { drawerTab_ = lastDrawerTab_ = 2; });
   add("Hide or show panels", modKey("\\"), Icon::Grid, [this] { panelsHidden_ = !panelsHidden_; });
   add("Reload assets", "", Icon::File, [this] { reloadAssets(); });
   if (!commandQuery_.empty()) {

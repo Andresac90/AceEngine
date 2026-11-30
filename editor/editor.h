@@ -10,6 +10,7 @@
 #include "render/renderer.h"
 #include "runtime/project.h"
 #include "script/script.h"
+#include "shader_graph.h"
 #include "theme.h"
 #include <atomic>
 #include <functional>
@@ -92,6 +93,11 @@ private:
   void drawPalette();
   void drawAssets();
   void drawConsole();
+  // Shaders tab (panels/shader_panel.cpp): one shader as HLSL or as a graph.
+  void drawShaders();
+  void drawShaderSource();
+  void drawShaderGraph();
+  void openShaderFile(int index);
   void drawCreateItems(); // the entries of the Create menu
   bool drawScriptButtons(Script& script); // Open / New script under a Script component
   std::string newScriptPath(const std::string& entityName);
@@ -190,7 +196,7 @@ private:
   bool panelsHidden_ = false;     // Cmd+\ hides every panel
   bool sceneOpen_ = true, inspectorOpen_ = true;
   int rightTab_ = 0;              // 0 Inspector, 1 Render, 2 Palette
-  int drawerTab_ = -1, lastDrawerTab_ = 0; // -1 closed, 0 Assets, 1 Console
+  int drawerTab_ = -1, lastDrawerTab_ = 0; // -1 closed, 0 Assets, 1 Console, 2 Shaders
   f32 leftEdge_ = 0, rightEdge_ = 0; // inner edges of the side cards this frame
   std::string hierarchyFilter_;
   Entity renaming_ = kNoEntity;
@@ -202,6 +208,17 @@ private:
   bool assetGrid_ = true;
   f32 assetTile_ = 88.0f;
   std::string consoleFilter_;
+  struct ShaderPanel {
+    std::vector<ShaderFile> files; // engine/shaders, read when the tab first opens
+    int file = -1;                 // the selected shader
+    bool graph = false;            // false: HLSL text, true: graph
+    ShaderGraph parsed;            // of the selected shader and its includes
+    int entry = -1;                // the graph starts at this node (vsMain / fsMain); -1 = every node
+    std::string shownFile;         // HLSL view: the shader, or the header a clicked node lives in
+    int scrollToLine = 0, highlightLine = 0; // 1-based
+    ImVec2 pan{20, 20};
+    f32 zoom = 1.0f;
+  } shaders_;
   bool consoleShow_[3] = {true, true, true};
   bool commandsOpen_ = false;
   std::string commandQuery_, componentQuery_;

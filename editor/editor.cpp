@@ -431,6 +431,10 @@ void Editor::buildUi() {
     else if (focusWindow == "Palette") rightTab_ = 2;
     else if (focusWindow == "Assets") drawerTab_ = 0;
     else if (focusWindow == "Console") drawerTab_ = 1;
+    else if (focusWindow == "Shaders" || focusWindow == "ShaderGraph") {
+      drawerTab_ = 2;
+      shaders_.graph = focusWindow == "ShaderGraph";
+    }
     else if (focusWindow == "Commands") openCommands();
     focusWindow.clear();
   }

@@ -6,7 +6,8 @@
 #include "assets/assets.h"
 #include "scene/scene.h"
 #include "script/script.h"
-#include "ui_text.h" // editor/
+#include "ui_text.h"
+#include "shader_graph.h" // editor/
 #include <filesystem>
 
 using namespace ace;
@@ -392,8 +393,39 @@ static void testSrgb() {
   CHECK(toLinear(vec3(2.0f)).r > 1.0f); // light colors above 1 keep growing
 }
 
+// The Shaders panel's graph, on a small shader and on the real path tracer.
+static void testShaderGraph() {
+  std::vector<ShaderFile> small = {
+      {"h.hlsli", "// a header\nfloat helper(float x) { return x * 2.0; }\n"},
+      {"s.hlsl", "#include \"h.hlsli\"\n[[vk::binding(1, 0)]] Texture2D tex : register(t1, space0);\n"
+                 "struct VsOut { float4 p : SV_Position; };\n"
+                 "float shade(float v) { return helper(v) + tex.Load(int3(0, 0, 0)).r; }\n"
+                 "float4 fsMain(VsOut i) : SV_Target0 { /* shade(9) in a comment is not a call */ return shade(1.0); }\n"}};
+  ShaderGraph g = parseShader(small, "s.hlsl");
+  int fs = g.find("fsMain"), shade = g.find("shade"), helper = g.find("helper"), tex = g.find("tex");
+  CHECK(fs >= 0 && shade >= 0 && helper >= 0 && tex >= 0 && g.find("VsOut") < 0);
+  CHECK(g.nodes[fs].kind == ShaderNode::Kind::Entry && g.nodes[tex].kind == ShaderNode::Kind::Resource);
+  CHECK(g.nodes[helper].file == "h.hlsli" && g.nodes[helper].line == 2 && g.nodes[shade].line == 4);
+  auto has = [&](int a, int b) { return std::any_of(g.edges.begin(), g.edges.end(), [&](const ShaderEdge& e) { return e.from == a && e.to == b; }); };
+  CHECK(has(fs, shade) && has(shade, helper) && has(shade, tex) && !has(fs, helper) && g.edges.size() == 3);
+  CHECK(g.reachable(fs).size() == 4);
+
+  std::vector<ShaderFile> real = loadShaderFolder(std::string(ACE_SOURCE_DIR) + "/engine/shaders");
+  ShaderGraph pt = parseShader(real, "pathtrace.hlsl");
+  int ptMain = pt.find("fsMain"), trace = pt.find("trace"), tri = pt.find("rayTriangle"), member = pt.find("traceMember");
+  CHECK(ptMain >= 0 && trace >= 0 && tri >= 0 && member >= 0 && pt.find("srgbToLinear") >= 0 && pt.find("crowdMembers") >= 0);
+  bool fsTraces = false, traceTests = false, memberReads = false;
+  for (const ShaderEdge& e : pt.edges) {
+    fsTraces |= e.from == ptMain && e.to == trace;
+    traceTests |= e.from == trace && e.to == tri;
+    memberReads |= e.from == member && e.to == pt.find("crowdMembers");
+  }
+  CHECK(fsTraces && traceTests && memberReads);
+}
+
 int main() {
   testSrgb();
+  testShaderGraph();
   testSceneRoundTrip();
   testSceneTolerantLoad();
   testHierarchy();

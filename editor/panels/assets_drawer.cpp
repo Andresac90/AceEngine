@@ -24,11 +24,14 @@ void Editor::drawDrawer() {
   if (tabButton("ASSETS", drawerTab_ == 0)) drawerTab_ = lastDrawerTab_ = 0;
   ImGui::SameLine();
   if (tabButton("CONSOLE", drawerTab_ == 1)) drawerTab_ = lastDrawerTab_ = 1;
+  ImGui::SameLine();
+  if (tabButton("SHADERS", drawerTab_ == 2)) drawerTab_ = lastDrawerTab_ = 2;
   ImGui::PopStyleVar();
   ImGui::SameLine(ImGui::GetWindowWidth() - 10 - kTitleH);
   if (ui::iconButton("##close", Icon::Close, false, ("Close (" + modKey("J") + ")").c_str(), kTitleH, 1.0f)) drawerTab_ = -1;
   if (drawerTab_ == 0) drawAssets();
   else if (drawerTab_ == 1) drawConsole();
+  else if (drawerTab_ == 2) drawShaders();
   ImGui::End();
 }
 
